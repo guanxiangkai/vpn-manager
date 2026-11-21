@@ -6,7 +6,7 @@
 
 ## 已实现边界
 
-- 管理网页登录使用 Argon2id 密码哈希；角色为 `admin` 或 `user`。普通用户只能获得 `work`；管理员可被授予 `home`、`work`。
+- 管理网页登录使用 Argon2id 密码哈希。角色 `admin` 或 `user` 决定后台管理权限。管理员可为每个账户单独授予 `home`、`work` 或两个网络。
 - 管理会话支持明确选择的两种模式：同源 HttpOnly、Secure、SameSite=Lax Cookie，或供 OSS 跨站访问的内存 Bearer。会话和 CSRF 不写入浏览器持久存储。
 - `GET /api/auth/me` 为无副作用的只读用户资料接口；Cookie 模式通过 `POST /api/auth/refresh` 恢复会话，Bearer 模式刷新页面后需重新登录。
 - 管理员可管理账户、设备登记记录和审计；普通用户仅可访问自己的资料和设备记录，不能读取或修改他人数据。服务端执行角色与账户隔离。
@@ -81,13 +81,13 @@ OSS 跨站模式下，所有 `/api` 请求（包括读取和预检）必须携�
 
 创建设备记录的请求体只有 `{ "device_id": string }`。`DeviceView` 为 `account_id`、`device_id`、`state`（`registered` 或 `removed`）、`created_at`、`updated_at`；移除记录不等于撤销 VPN 访问。
 
-`UserView.protected` 标记固定系统管理员 `guanxiangkai`。该账户不能降级或停用，服务端在事务中返回 `409 system_admin_protected`，其他管理员也不能绕过。其密码、网络授权仍走既有更新及审计流程；普通用户仍只能拥有工作网络权限。
+`UserView.protected` 标记固定系统管理员 `guanxiangkai`。该账户不能降级或停用，服务端在事务中返回 `409 system_admin_protected`。密码和网络授权沿用账户更新和审计流程。只修改角色时保留原有网络授权。
 
 网络目录迁移将数据库 v6 增量升级到 v7，保留既有账户、会话和授权。目录编辑不生成网关投递任务；改名不更换网络标识。旧代码拒绝 v7 数据库，恢复时必须使用发布前一致快照和对应旧代码，不能只回退程序。
 
 ## 网关权限与恢复
 
-账户创建、密码、角色、网络权限及启用状态变更，会与递增 generation 和 outbox 在同一 SQLite 事务内提交。密码用 X25519/HKDF/AES-GCM 封装，仅 root 网关可解密；成功回执后清除 outbox 密文。`pending` 保留原任务重试，显式失败可用同步命令的 `--retry-failed` 重试。不得把待下发状态显示成已生效。
+账户创建、密码、网络权限及启用状态变更，会与递增 generation 和 outbox 在同一 SQLite 事务内提交。密码用 X25519/HKDF/AES-GCM 封装，仅 root 网关可解密；成功回执后清除 outbox 密文。`pending` 保留原任务重试，显式失败可用同步命令的 `--retry-failed` 重试。不得把待下发状态显示成已生效。
 
 持续同步使用 `--watch`，不自动重放明确失败的任务。排查失败原因后，先停止持续服务，再用 `--once --retry-failed` 执行受控重试，核对具体 generation 后恢复服务；不要同时启动多个消费者。
 

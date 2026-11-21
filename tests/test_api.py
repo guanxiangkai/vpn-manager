@@ -219,34 +219,28 @@ def test_gateway_restart_pending_and_unavailable_never_claim_applied(database):
     assert unavailable.get('/api/admin/gateway-status').status_code == 503
 
 
-def test_user_role_is_work_only_across_create_update_bootstrap_and_downgrade(tmp_path):
-    database = tmp_path / 'manager.sqlite3'
-    bootstrap(str(database), [
-        {'username': 'adminone', 'password': 'correct-horse-admin-one', 'role': 'admin', 'networks': ['home', 'work']},
-        {'username': 'admintwo', 'password': 'correct-horse-admin-two', 'role': 'admin', 'networks': ['home']},
-        {'username': 'member', 'password': 'correct-horse-member', 'role': 'user', 'networks': ['work']},
-    ])
-    client = client_for(database)
-    token = login(client)
-    rejected = client.post('/api/admin/users', headers=csrf(token), json={
-        'username': 'badmember', 'password': 'correct-horse-bad-member', 'role': 'user', 'networks': ['home'],
+def test_regular_users_can_be_granted_home_and_work_independently(database):
+    admin = client_for(database)
+    token = login(admin)
+    created = admin.post('/api/admin/users', headers=csrf(token), json={
+        'username': 'dualuser', 'password': 'correct-horse-dual-user', 'role': 'user', 'networks': ['home', 'work'],
     })
-    assert rejected.status_code == 422
-    assert Store(database).find_user('badmember') is None
-    assert client.patch('/api/admin/users/member', headers=csrf(token), json={'networks': ['home']}).status_code == 422
-    assert client.get('/api/auth/me').status_code == 200
-    downgraded = client.patch('/api/admin/users/adminone', headers=csrf(token), json={'role': 'user'})
-    assert downgraded.status_code == 200
-    assert downgraded.json()['role'] == 'user'
-    assert downgraded.json()['networks'] == ['work']
-    assert client.get('/api/auth/me').status_code == 401
-    with pytest.raises(ValueError, match='无效账户记录'):
-        bootstrap(str(tmp_path / 'invalid.sqlite3'), [
-            {'username': 'badmember', 'password': 'correct-horse-bad-member', 'role': 'user', 'networks': ['home']},
-        ])
+    assert created.status_code == 201
+    assert created.json()['role'] == 'user'
+    assert created.json()['networks'] == ['home', 'work']
+
+    member = client_for(database, '192.0.2.11')
+    login(member, 'dualuser', 'correct-horse-dual-user')
+    assert [network['id'] for network in member.get('/api/networks').json()] == ['home', 'work']
+    assert member.get('/api/admin/users').status_code == 403
+
+    updated = admin.patch('/api/admin/users/dualuser', headers=csrf(token), json={'networks': ['home']})
+    assert updated.status_code == 200
+    assert updated.json()['role'] == 'user'
+    assert updated.json()['networks'] == ['home']
 
 
-def test_role_downgrade_revokes_sessions_and_queues_gateway_policy(tmp_path):
+def test_role_downgrade_revokes_sessions_and_preserves_gateway_policy(tmp_path):
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
@@ -260,9 +254,21 @@ def test_role_downgrade_revokes_sessions_and_queues_gateway_policy(tmp_path):
     client = TestClient(create_app(database, gateway_public_key=public), base_url=ALLOWED_ORIGIN)
     token = login(client)
     response = client.patch('/api/admin/users/adminone', headers=csrf(token), json={'role': 'user'})
-    assert response.status_code == 200 and response.json()['networks'] == ['work']
+    assert response.status_code == 200
+    assert response.json()['role'] == 'user'
+    assert response.json()['networks'] == ['home', 'work']
     assert client.get('/api/auth/me').status_code == 401
-    status = Store(database).gateway_status('adminone')
+    store = Store(database)
+    assert store.gateway_status('adminone')['generation'] == 1
+
+    token = login(client, 'admintwo', 'correct-horse-admin-two')
+    unchanged = client.patch('/api/admin/users/adminone', headers=csrf(token), json={'networks': ['work', 'home']})
+    assert unchanged.status_code == 200
+    assert store.gateway_status('adminone')['generation'] == 1
+
+    updated = client.patch('/api/admin/users/adminone', headers=csrf(token), json={'networks': ['home']})
+    assert updated.status_code == 200 and updated.json()['networks'] == ['home']
+    status = store.gateway_status('adminone')
     assert status['generation'] == 2 and status['state'] == 'queued'
 
 
@@ -458,21 +464,19 @@ def test_schema_v4_migrates_to_gateway_v6_without_projecting_existing_accounts(t
         assert connection.execute("SELECT COUNT(*) FROM audit_events WHERE action='gateway_schema_upgrade'").fetchone()[0] == 1
 
 
-def test_schema_v5_migration_normalizes_legacy_user_networks(tmp_path):
+def test_schema_v5_migration_preserves_legacy_user_networks(tmp_path):
     path = tmp_path / 'v5.sqlite3'
     bootstrap(str(path), [{'username': 'member', 'password': 'correct-horse-member', 'role': 'user', 'networks': ['work']}])
     client = client_for(path)
     login(client, 'member', 'correct-horse-member')
     with Store(path).write_transaction() as connection:
-        connection.execute("DELETE FROM user_networks WHERE username='member'")
         connection.execute("INSERT INTO user_networks(username,network) VALUES ('member','home')")
         connection.execute("UPDATE schema_metadata SET value='5' WHERE key='schema_version'")
     Store(path).initialize()
-    assert Store(path).find_user('member')['networks'] == ['work']
-    assert client.get('/api/auth/me').status_code == 401
+    assert Store(path).find_user('member')['networks'] == ['home', 'work']
+    assert client.get('/api/auth/me').status_code == 200
     with Store(path).connect() as connection:
         assert connection.execute("SELECT value FROM schema_metadata WHERE key='schema_version'").fetchone()[0] == str(SCHEMA_VERSION)
-        assert connection.execute("SELECT COUNT(*) FROM audit_events WHERE action='user_network_policy_upgrade'").fetchone()[0] == 1
 
 
 def test_migration_failure_rolls_back_schema_and_old_session_revocation(tmp_path, monkeypatch):

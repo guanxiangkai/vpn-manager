@@ -102,17 +102,6 @@ class Store:
                 self.audit(connection, actor=None, source_ip=None, action="authentication_schema_upgrade", target="password_auth_v4", outcome="success")
             if version == "4":
                 self.audit(connection, actor=None, source_ip=None, action="gateway_schema_upgrade", target="gateway_sync_v5", outcome="success")
-            if version in {"1", "2", "3", "4", "5"}:
-                # 历史版本允许 user 持有 home。升级时将其原子收敛为唯一
-                # 的 work，之后所有公开写入口会拒绝该越权组合。
-                affected_users = [row[0] for row in connection.execute(
-                    "SELECT u.username FROM users u WHERE u.role='user' AND EXISTS(SELECT 1 FROM user_networks n WHERE n.username=u.username AND n.network<>'work')"
-                )]
-                connection.execute("DELETE FROM user_networks WHERE username IN (SELECT username FROM users WHERE role='user')")
-                connection.execute("INSERT INTO user_networks(username,network) SELECT username,'work' FROM users WHERE role='user'")
-                for username in affected_users:
-                    self.revoke_sessions(connection, username)
-                self.audit(connection, actor=None, source_ip=None, action="user_network_policy_upgrade", target="user_work_only_v6", outcome="success")
             # 增量创建目录，不重写既有授权表、会话、网关版本或路由。
             connection.execute("""CREATE TABLE IF NOT EXISTS network_catalog (
                 id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE,

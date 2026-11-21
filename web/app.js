@@ -554,6 +554,8 @@ async function openUserDialog(user = null, focusNetworks = false) {
       input.checked = user?.networks.includes(network.id) || false;
       label.append(input, icon(networkIcon(network.id)), textElement("span", network.name)); return label;
     }));
+    // 新建账户沿用原有的工作网络默认值；编辑时完整保留服务端返回的授权选择。
+    if (!user) $("#network-choices input[value='work']").checked = true;
     syncNetworkChoices(); elements.saveUser.disabled = false;
     if (focusNetworks) $("#network-choices input:not(:disabled)")?.focus();
   } catch (error) {
@@ -562,12 +564,9 @@ async function openUserDialog(user = null, focusNetworks = false) {
   }
 }
 function syncNetworkChoices() {
-  const member = document.querySelector("input[name='managed-role']:checked").value === "user";
-  $("#network-choices").querySelectorAll("input").forEach((input) => {
-    input.disabled = member;
-    if (member) input.checked = input.value === "work";
-  });
-  $("#network-choices-hint").textContent = member ? `普通用户仅可授权「${networkText("work")}」；草稿不能授权。` : "仅分配该账户需要访问的网络，草稿不能授权。";
+  // 网络授权与账户角色独立：管理员网页权限由角色控制，VPN 网络范围由勾选项控制。
+  $("#network-choices").querySelectorAll("input").forEach((input) => { input.disabled = false; });
+  $("#network-choices-hint").textContent = "可同时授权家庭和工作网络；草稿不能授权。";
 }
 function selectedNetworks() { return [...$("#network-choices").querySelectorAll("input:checked")].map((input) => input.value); }
 async function submitUser(event) {

@@ -31,12 +31,6 @@ class UserCreate(StrictModel):
             raise ValueError("网络权限不能重复")
         return value
 
-    @model_validator(mode="after")
-    def user_role_is_work_only(self) -> "UserCreate":
-        if self.role == "user" and self.networks != ["work"]:
-            raise ValueError("普通用户只能拥有 work 网络权限")
-        return self
-
 
 class UserUpdate(StrictModel):
     password: SecretStr | None = Field(default=None, min_length=10, max_length=256)
@@ -50,14 +44,6 @@ class UserUpdate(StrictModel):
         if value is not None and len(value) != len(set(value)):
             raise ValueError("网络权限不能重复")
         return value
-
-    @model_validator(mode="after")
-    def explicit_user_role_is_work_only(self) -> "UserUpdate":
-        # 未携带 role 时需由服务层按账户当前角色判断；这里先拒绝请求自身
-        # 已明确把最终角色设为 user 的越权组合。
-        if self.role == "user" and self.networks is not None and self.networks != ["work"]:
-            raise ValueError("普通用户只能拥有 work 网络权限")
-        return self
 
 
 class UserView(StrictModel):

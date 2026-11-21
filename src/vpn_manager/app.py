@@ -413,20 +413,12 @@ def create_app(database_path: str | Path = "./vpn-manager.sqlite3", *, allowed_o
             next_role = payload.role if payload.role is not None else current["role"]
             next_active = payload.active if payload.active is not None else current["active"]
             protect_last_admin(connection, current, next_role, next_active)
-            # 降为普通用户即使没有显式 networks 也必须收敛为唯一的 work
-            # 权限；不让旧管理员的 home 授权滞留在账户或网关投影中。
-            next_networks = payload.networks if payload.networks is not None else current["networks"]
-            if next_role == "user":
-                if payload.networks is None and current["role"] != "user":
-                    next_networks = ["work"]
-                if next_networks != ["work"]:
-                    raise ApiError(422, "invalid_network_policy", "普通用户只能拥有 work 网络权限。")
+            next_networks = sorted(payload.networks) if payload.networks is not None else current["networks"]
             role_changed = next_role != current["role"]
             vpn_changed = (
                 next_active != current["active"]
                 or next_networks != current["networks"]
                 or payload.password is not None
-                or role_changed
             )
             changed = role_changed or vpn_changed
             if changed:

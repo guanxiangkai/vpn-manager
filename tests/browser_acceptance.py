@@ -214,6 +214,27 @@ def test_admin_live_connections_refreshes_and_adapts_to_narrow_screens(context, 
     expect(page.locator("#connections-sampled")).to_have_attribute("datetime", "2026-01-01T00:06:00Z")
 
 
+def test_role_selection_preserves_both_vpn_grants(context, live_env):
+    page = context.new_page()
+    _login(page, live_env, ADMIN)
+    page.locator('.nav-item[data-page="users"]').click()
+    page.locator("#open-create-user").click()
+
+    home = page.locator('#network-choices input[value="home"]')
+    work = page.locator('#network-choices input[value="work"]')
+    ordinary = page.locator('input[name="managed-role"][value="user"]')
+    administrator = page.locator('input[name="managed-role"][value="admin"]')
+    expect(ordinary).to_be_checked()
+    expect(work).to_be_checked()
+    home.check()
+    administrator.check()
+    ordinary.check()
+    expect(home).to_be_checked()
+    expect(work).to_be_checked()
+    expect(home).to_be_enabled()
+    expect(work).to_be_enabled()
+
+
 def test_member_can_read_own_access_overview(context, live_env):
     page = context.new_page()
     _login(page, live_env, MEMBER)
