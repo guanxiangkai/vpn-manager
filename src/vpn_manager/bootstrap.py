@@ -43,10 +43,13 @@ def bootstrap(database_path: str, payload: Any, gateway_public_key: bytes | None
                     "INSERT INTO user_networks(username, network) VALUES (?, ?)",
                     [(user.username, network) for network in user.networks],
                 )
+                if user.allowed_destinations is not None:
+                    store.set_destination_grants(connection, user.username, user.allowed_destinations)
                 if gateway_public_key is not None:
                     generation = store.next_gateway_generation(connection, user.username)
                     envelope = seal_credential(gateway_public_key, user.username, generation, user.password.get_secret_value())
-                    store.queue_gateway_change(connection, user.username, generation, True, user.networks, envelope)
+                    store.queue_gateway_change(connection, user.username, generation, True, user.networks, envelope,
+                                               allowed_destinations=user.allowed_destinations)
         except sqlite3.IntegrityError as error:
             raise ValueError("账户初始化无法创建账户记录") from error
     return len(users)

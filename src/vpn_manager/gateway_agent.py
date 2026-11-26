@@ -21,12 +21,58 @@ from typing import Any
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
+from .destination_policy import normalize_destinations
 from .gateway_sync import MAX_MESSAGE_BYTES, open_credential
 from .home_egress import HomeEgressRouter, NON_PUBLIC_V4, home_enabled
 
 
 class ProjectionError(Exception):
     """只传播固定错误码，不传播密码、NT 凭据、VICI 数据或系统命令输出。"""
+
+
+def configured_paths(settings: dict[str, Any], account: dict[str, Any]):
+    for network in account["networks"]:
+        path = settings["networks"][network]
+        yield path
+        if account.get("allowed_destinations") is not None:
+            yield from path.get("explicit_paths", [])
+
+
+def selected_destinations(provisioned: list[str], grants: list[str] | None) -> list[str]:
+    if grants is None:
+        return provisioned
+    ranges = [ipaddress.IPv4Network(value) for value in provisioned]
+    selected = set()
+    for value in grants:
+        grant = ipaddress.IPv4Network(value)
+        for network in ranges:
+            if grant.subnet_of(network):
+                selected.add(grant)
+            elif network.subnet_of(grant):
+                selected.add(network)
+    return [str(network) for network in sorted(selected)]
+
+
+def validate_explicit_paths(settings: dict[str, Any]) -> None:
+    try:
+        for net in settings["networks"].values():
+            existing = [ipaddress.IPv4Network(value) for value in net["selectors"]]
+            for path in net.get("explicit_paths", []):
+                if set(path) != {"interface", "snat", "selectors", "forward_destinations"}:
+                    raise ValueError()
+                if not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", path["interface"]):
+                    raise ValueError()
+                ipaddress.IPv4Address(path["snat"])
+                ranges = normalize_destinations(path["selectors"])
+                if not ranges or ranges != normalize_destinations(path["forward_destinations"]):
+                    raise ValueError()
+                for value in ranges:
+                    network = ipaddress.IPv4Network(value)
+                    if any(network.overlaps(current) for current in existing):
+                        raise ValueError()
+                    existing.append(network)
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        raise ProjectionError("invalid_explicit_path_config") from error
 
 
 def canonical(value: object) -> bytes:
@@ -101,7 +147,8 @@ def check_request(request: object) -> dict[str, Any]:
         if set(request) != {"action", "username"}:
             raise ProjectionError("invalid_request")
         return request
-    if set(request) != {"action", "operation_id", "username", "generation", "active", "networks", "credential_envelope"}:
+    required = {"action", "operation_id", "username", "generation", "active", "networks", "credential_envelope"}
+    if set(request) - required - {"allowed_destinations"} or not required.issubset(request):
         raise ProjectionError("invalid_request")
     if not isinstance(request["operation_id"], str) or re.fullmatch(r"[0-9a-f]{32}", request["operation_id"]) is None:
         raise ProjectionError("invalid_request")
@@ -112,6 +159,12 @@ def check_request(request: object) -> dict[str, Any]:
     if (not isinstance(networks, list) or any(n not in ("home", "work") for n in networks)
             or len(networks) != len(set(networks)) or (request["active"] and not networks)):
         raise ProjectionError("invalid_request")
+    destinations = request.get("allowed_destinations")
+    if destinations is not None:
+        try:
+            normalize_destinations(destinations)
+        except (TypeError, ValueError) as error:
+            raise ProjectionError("invalid_destinations") from error
     if request["credential_envelope"] is not None and not isinstance(request["credential_envelope"], dict):
         raise ProjectionError("invalid_request")
     return request
@@ -171,11 +224,13 @@ class ViciDriver:
     def load(self, username: str, account: dict[str, Any]) -> None:
         name = self.name(username)
         local_ts = [self.settings["management_ip"] + "/32"]
+        destinations = account.get("allowed_destinations")
         if home_enabled(self.settings, account):
             local_ts = ["0.0.0.0/0"]
         else:
-            for network in account["networks"]:
-                local_ts.extend(self.settings["networks"][network]["selectors"])
+            for path in configured_paths(self.settings, account):
+                local_ts.extend(selected_destinations(path["selectors"], destinations))
+            local_ts = list(dict.fromkeys(local_ts))
         # 每个用户只能匹配其已验证 EAP 身份，不能按可伪造的 IKE ID 分配权限。
         connection = {
             "version": "2", "local_addrs": [self.settings["local_address"]],
@@ -250,16 +305,25 @@ class NftFirewall:
             prefix_out = f"ipsec out reqid {reqid} ip daddr {pool}"
             if account["active"] and username not in quarantined:
                 result.append(f"add rule inet {self.table} {self.input_chain} {prefix_in} ip daddr {self.settings['management_ip']} tcp dport {self.settings['management_port']} accept")
-                for network in account["networks"]:
-                    net = self.settings["networks"][network]
-                    destinations = ", ".join(net["forward_destinations"])
-                    result.extend([
-                        f'add rule inet {self.table} {self.forward_chain} {prefix_in} ip daddr {{ {destinations} }} oifname "{net["interface"]}" accept',
-                        f'add rule inet {self.table} {self.forward_chain} {prefix_out} ip saddr {{ {destinations} }} iifname "{net["interface"]}" ct state established,related accept',
-                        f'add rule ip {self.nat_table} postrouting ip saddr {pool} ip daddr {{ {destinations} }} oifname "{net["interface"]}" snat to {net["snat"]}',
-                    ])
-                    if "alias" in net:
-                        result.append(f'add rule ip {self.nat_table} prerouting {prefix_in} ip daddr {net["alias"]} dnat ip prefix to ip daddr map {{ {net["alias"]} : {net["real"]} }}')
+                grants = account.get("allowed_destinations")
+                for net in configured_paths(self.settings, account):
+                    direct = selected_destinations(net["forward_destinations"], grants)
+                    aliases = selected_destinations([net["alias"]], grants) if "alias" in net else []
+                    # Check the original destination as well as the translated one.
+                    # An allowed alias must not authorize its real IP by accident.
+                    paths = [(direct, direct)] if direct else []
+                    if aliases:
+                        orig = ", ".join(aliases)
+                        result.append(f'add rule ip {self.nat_table} prerouting {prefix_in} ip daddr {{ {orig} }} dnat ip prefix to ip daddr map {{ {net["alias"]} : {net["real"]} }}')
+                        paths.append((aliases, [net["real"]]))
+                    for original, reached in paths:
+                        destinations = ", ".join(reached)
+                        match = f'ct original ip daddr {{ {", ".join(original)} }} ' if grants is not None else ""
+                        result.extend([
+                            f'add rule inet {self.table} {self.forward_chain} {prefix_in} ip daddr {{ {destinations} }} {match}oifname "{net["interface"]}" accept',
+                            f'add rule inet {self.table} {self.forward_chain} {prefix_out} ip saddr {{ {destinations} }} {match}iifname "{net["interface"]}" ct state established,related accept',
+                            f'add rule ip {self.nat_table} postrouting ip saddr {pool} ip daddr {{ {destinations} }} {match}oifname "{net["interface"]}" snat to {net["snat"]}',
+                        ])
                 if home_enabled(self.settings, account):
                     home = self.settings["networks"]["home"]
                     public = ", ".join(NON_PUBLIC_V4)
@@ -379,9 +443,18 @@ class GatewayAgent:
             if index >= 1024:
                 raise ProjectionError("account_capacity")
             pool = str(ipaddress.IPv4Network((int(ipaddress.IPv4Address("10.77.64.0")) + 16 * index, 28)))
+            # Omitted by a legacy caller means retain an existing custom grant;
+            # explicit null is the deliberate reset to legacy network behavior.
+            if "allowed_destinations" in request:
+                allowed_destinations = (None if request["allowed_destinations"] is None
+                                        else normalize_destinations(request["allowed_destinations"]))
+            else:
+                allowed_destinations = old.get("allowed_destinations") if old else None
             self.state["accounts"][username] = {
                 "generation": generation, "request_digest": digest, "operation_id": request["operation_id"],
-                "active": request["active"], "networks": sorted(request["networks"]), "nt": credential,
+                "active": request["active"], "networks": sorted(request["networks"]),
+                "allowed_destinations": allowed_destinations,
+                "nt": credential,
                 "index": index, "pool": pool, "reqid": 60001 + index, "state": "pending",
             }
             self.save()
@@ -518,6 +591,7 @@ def main() -> None:
         if not arguments.config:
             parser.error("需要配置路径")
         settings = json.loads(private_file(arguments.config))
+        validate_explicit_paths(settings)
         private_directory(arguments.state_directory)
         lock = arguments.state_directory / "agent.lock"
         with lock.open("a") as stream:

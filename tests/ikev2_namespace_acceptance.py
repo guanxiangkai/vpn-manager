@@ -88,9 +88,10 @@ class Acceptance:
                 self.run(['ip','link','set',link,'up'],role)
         self.run(['ip','route','add','default','via','10.240.0.1'],'client')
         self.run(['ip','route','add','default','via','10.240.1.1'],'lan')
-        for net,addr in [('192.168.50.0/24','192.168.50.1/32'),('192.168.3.0/24','192.168.3.1/32'),('10.77.30.0/24','10.77.30.1/32')]:
+        for net,addr in [('192.168.50.0/24','192.168.50.1/32'),('192.168.3.0/24','192.168.3.1/32'),('10.77.30.0/24','10.77.30.1/32'),('192.168.6.0/24','192.168.6.1/32')]:
             self.run(['ip','addr','add',addr,'dev','lo'],'lan')
             self.run(['ip','route','add',net,'via','10.240.1.2'],'gateway')
+        self.run(['ip', 'addr', 'add', '192.168.6.2/32', 'dev', 'lo'], 'lan')
         self.run(['ip','addr','add','10.77.60.1/32','dev','lo'],'gateway')
         self.run(['sysctl','-qw','net.ipv4.ip_forward=1'],'gateway')
         self.run(['nft','-f','-'],'gateway',data=b'add table inet pve2_vpn\nadd chain inet pve2_vpn input { type filter hook input priority 0; policy accept; }\nadd chain inet pve2_vpn forward { type filter hook forward priority 0; policy drop; }\n')
@@ -130,12 +131,12 @@ class Acceptance:
     def session(self,role):
         with socket.socket(socket.AF_UNIX) as peer:
             peer.settimeout(5);peer.connect(str(self.sockets[role]));yield vici.Session(peer)
-    def project(self,username,networks,active=True,password=False):
+    def project(self,username,networks,active=True,password=False,**policy):
         self.generation[username]+=1;g=self.generation[username]
         envelope=seal_credential(self.public,username,g,self.passwords[username]) if password else None
         for operation in ('install',): self._diagnostic_wrap(self.agent.firewall, operation)
         for operation in ('load', 'forget', 'terminate'): self._diagnostic_wrap(self.agent.driver, operation)
-        reply=self.agent.apply({'action':'apply_account','operation_id':uuid.uuid4().hex,'username':username,'generation':g,'active':active,'networks':networks,'credential_envelope':envelope})
+        reply=self.agent.apply({'action':'apply_account','operation_id':uuid.uuid4().hex,'username':username,'generation':g,'active':active,'networks':networks,'credential_envelope':envelope,**policy})
         if reply.get('state') == 'pending': self._projection_diagnostic(reply)
         self.check('projection_'+username+'_'+str(g),reply['state']=='applied')
     def clean_client(self):
@@ -185,7 +186,8 @@ class Acceptance:
         with self.session('client') as s:s.load_cert({'type':'X509','flag':'CA','data':ca.read_bytes()})
         settings={'vici_socket':str(self.sockets['gateway']),'local_address':'10.240.0.1','server_identity':'gateway.test','server_certificate':str(cert),'management_ip':'10.77.60.1','management_port':8443,'networks':{
           'home':{'selectors':['192.168.50.0/24','10.77.50.0/24'],'forward_destinations':['192.168.50.0/24'],'interface':'site','snat':'10.240.1.1','alias':'10.77.50.0/24','real':'192.168.50.0/24'},
-          'work':{'selectors':['192.168.3.0/24','10.77.30.0/24'],'forward_destinations':['192.168.3.0/24','10.77.30.0/24'],'interface':'site','snat':'10.240.1.1'}}}
+          'work':{'selectors':['192.168.3.0/24','10.77.30.0/24'],'forward_destinations':['192.168.3.0/24','10.77.30.0/24'],'interface':'site','snat':'10.240.1.1',
+                  'explicit_paths':[{'selectors':['192.168.6.0/24'],'forward_destinations':['192.168.6.0/24'],'interface':'site','snat':'10.240.1.1'}]}}}
         harness=self
         class IsolatedNft(NftFirewall):
             @staticmethod
@@ -202,6 +204,19 @@ class Acceptance:
         self.connect('admin',wrong=True,expect=False)
         self.connect('admin');self.project('admin',['work']);self.ping('192.168.50.1',False,'existing_home_flow_revoked')
         self.connect('admin');self.ping('192.168.3.1',True,'downgraded_work');self.ping('192.168.50.1',False,'downgraded_home_denied')
+        self.project('member', ['work'], allowed_destinations=['192.168.6.0/24'])
+        self.connect('member')
+        self.ping('192.168.6.1', True, 'explicit_subnet_first_host')
+        self.ping('192.168.6.2', True, 'explicit_subnet_second_host')
+        self.ping('192.168.3.1', False, 'unlisted_work_network_denied')
+        self.project('member', ['work'], allowed_destinations=['192.168.6.1'])
+        self.connect('member')
+        self.ping('192.168.6.1', True, 'explicit_single_host')
+        self.ping('192.168.6.2', False, 'explicit_neighbour_denied')
+        self.project('member', ['work'], allowed_destinations=None)
+        self.connect('member')
+        self.ping('192.168.3.1', True, 'default_work_access_restored')
+        self.ping('192.168.6.1', False, 'explicit_only_subnet_denied_by_default')
         self.project('member',['work'],active=False);self.connect('member',expect=False)
     def cleanup(self):
         for p in reversed(self.processes):

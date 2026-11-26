@@ -9,9 +9,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterator
 
+from .destination_policy import normalize_destinations
 from .security import token_hash, utc_text
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 MAX_ENROLLED_DEVICES = 10
 
 
@@ -62,7 +63,7 @@ class Store:
             tables = {r[0] for r in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             old = connection.execute("SELECT value FROM schema_metadata WHERE key='schema_version'").fetchone() if "schema_metadata" in tables else None
             version = old[0] if old else None
-            if version not in {None, "1", "2", "3", "4", "5", "6", "7"}:
+            if version not in {None, "1", "2", "3", "4", "5", "6", "7", "8"}:
                 raise RuntimeError("不支持的数据库结构版本")
             if version is None and tables - {"sqlite_sequence"}:
                 raise RuntimeError("已有数据库缺少结构版本，拒绝猜测迁移")
@@ -107,13 +108,19 @@ class Store:
                 id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE,
                 description TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('existing','draft')),
                 version INTEGER NOT NULL CHECK(version>=1), created_at TEXT NOT NULL, updated_at TEXT NOT NULL)""")
-            if version != "7":
+            if version not in {"7", "8"}:
                 now = utc_text()
                 connection.executemany("INSERT INTO network_catalog(id,name,description,state,version,created_at,updated_at) VALUES (?,?,?,'existing',1,?,?) ON CONFLICT(id) DO NOTHING", [
                     ("home", "家庭", "家庭局域网资源", now, now),
                     ("work", "工作", "工作内网资源", now, now),
                 ])
                 self.audit(connection, actor=None, source_ip=None, action="network_catalog_upgrade", target="network_catalog_v7", outcome="success")
+            if version != "8":
+                for table in ("users", "gateway_outbox"):
+                    columns = {r[1] for r in connection.execute(f"PRAGMA table_info({table})")}
+                    if "allowed_destinations_json" not in columns:
+                        connection.execute(f"ALTER TABLE {table} ADD COLUMN allowed_destinations_json TEXT")
+                self.audit(connection, actor=None, source_ip=None, action="destination_grants_upgrade", target="destination_grants_v8", outcome="success")
             connection.execute("INSERT INTO schema_metadata(key,value) VALUES ('schema_version',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(SCHEMA_VERSION),))
 
     def list_networks(self, username: str | None = None) -> list[dict]:
@@ -129,7 +136,16 @@ class Store:
         if row is None:
             return None
         networks = [r[0] for r in connection.execute("SELECT network FROM user_networks WHERE username=? ORDER BY network", (row["username"],))]
-        return {**dict(row), "active": bool(row["active"]), "networks": networks}
+        user = dict(row)
+        destinations = user.pop("allowed_destinations_json")
+        return {**user, "active": bool(row["active"]), "networks": networks,
+                "allowed_destinations": json.loads(destinations) if destinations is not None else None}
+
+    @staticmethod
+    def set_destination_grants(connection, username: str, values: list[str] | None) -> None:
+        destinations = normalize_destinations(values)
+        document = json.dumps(destinations, separators=(",", ":")) if destinations is not None else None
+        connection.execute("UPDATE users SET allowed_destinations_json=? WHERE username=?", (document, username))
 
     def find_user(self, username: str) -> dict | None:
         with self.connect() as connection:
@@ -207,12 +223,14 @@ class Store:
         row = connection.execute("SELECT generation FROM gateway_accounts WHERE username=?", (username,)).fetchone()
         return (row["generation"] + 1) if row else 1
 
-    def queue_gateway_change(self, connection, username: str, generation: int, active: bool, networks: list[str], credential_envelope: dict | None) -> str:
+    def queue_gateway_change(self, connection, username: str, generation: int, active: bool, networks: list[str], credential_envelope: dict | None, *, allowed_destinations: list[str] | None = None, reset_destinations: bool = False) -> str:
         """将完整期望状态原子入队；后续版本会取代尚未执行的旧版本。"""
         if generation != self.next_gateway_generation(connection, username) or not isinstance(active, bool):
             raise ValueError("无效网关同步版本")
         if not isinstance(networks, list) or len(networks) != len(set(networks)) or set(networks) - {"home", "work"} or (active and not networks):
             raise ValueError("无效网关网络权限")
+        destinations = normalize_destinations(allowed_destinations)
+        destinations_json = json.dumps(destinations, separators=(",", ":")) if destinations is not None or reset_destinations else None
         envelope_json = None
         if credential_envelope is not None:
             envelope_json = json.dumps(credential_envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
@@ -224,7 +242,7 @@ class Store:
             connection.execute("UPDATE gateway_outbox SET state='superseded', credential_envelope=NULL, updated_at=? WHERE username=? AND state IN ('queued','pending','failed')", (now, username))
         else:
             connection.execute("UPDATE gateway_outbox SET state='superseded', credential_envelope=NULL, updated_at=? WHERE username=? AND state IN ('queued','pending','failed') AND credential_envelope IS NULL", (now, username))
-        connection.execute("INSERT INTO gateway_outbox(operation_id,username,generation,active,networks_json,credential_envelope,state,created_at,updated_at) VALUES (?,?,?,?,?,?, 'queued',?,?)", (operation_id, username, generation, int(active), json.dumps(sorted(networks), separators=(",", ":")), envelope_json, now, now))
+        connection.execute("INSERT INTO gateway_outbox(operation_id,username,generation,active,networks_json,credential_envelope,allowed_destinations_json,state,created_at,updated_at) VALUES (?,?,?,?,?,?,?, 'queued',?,?)", (operation_id, username, generation, int(active), json.dumps(sorted(networks), separators=(",", ":")), envelope_json, destinations_json, now, now))
         blocking = connection.execute("SELECT code FROM gateway_outbox WHERE username=? AND credential_envelope IS NOT NULL AND state='failed' ORDER BY generation LIMIT 1", (username,)).fetchone()
         state, code = ("failed", blocking["code"]) if blocking else ("queued", None)
         connection.execute("INSERT INTO gateway_accounts(username,generation,applied_generation,state,code,updated_at) VALUES (?,?,NULL,?,?,?) ON CONFLICT(username) DO UPDATE SET generation=excluded.generation,state=excluded.state,code=excluded.code,updated_at=excluded.updated_at", (username, generation, state, code, now))
@@ -242,6 +260,9 @@ class Store:
             item = dict(row)
             item["active"] = bool(item["active"])
             item["networks"] = json.loads(item.pop("networks_json"))
+            destinations = item.pop("allowed_destinations_json")
+            if destinations is not None:
+                item["allowed_destinations"] = json.loads(destinations)
             item["credential_envelope"] = json.loads(item["credential_envelope"]) if item["credential_envelope"] else None
             jobs.append(item)
         return jobs

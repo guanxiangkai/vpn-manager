@@ -240,6 +240,32 @@ def test_regular_users_can_be_granted_home_and_work_independently(database):
     assert updated.json()['networks'] == ['home']
 
 
+def test_destination_grants_create_read_update_reset_and_deny_all(database):
+    admin = client_for(database)
+    token = login(admin)
+    created = admin.post('/api/admin/users', headers=csrf(token), json={
+        'username': 'scopeduser', 'password': 'correct-horse-scoped-user', 'role': 'user',
+        'networks': ['work'], 'allowed_destinations': ['192.168.6.10', '192.168.6.0/24', '192.168.6.10/32'],
+    })
+    assert created.status_code == 201, created.text
+    assert created.json()['allowed_destinations'] == ['192.168.6.0/24', '192.168.6.10/32']
+
+    listed = admin.get('/api/admin/users').json()
+    assert next(row for row in listed if row['username'] == 'scopeduser')['allowed_destinations'] == ['192.168.6.0/24', '192.168.6.10/32']
+
+    denied = admin.patch('/api/admin/users/scopeduser', headers=csrf(token), json={'allowed_destinations': []})
+    assert denied.status_code == 200, denied.text
+    assert denied.json()['allowed_destinations'] == []
+
+    reset = admin.patch('/api/admin/users/scopeduser', headers=csrf(token), json={'allowed_destinations': None})
+    assert reset.status_code == 200, reset.text
+    assert reset.json()['allowed_destinations'] is None
+
+    unchanged = admin.patch('/api/admin/users/scopeduser', headers=csrf(token), json={'networks': ['work']})
+    assert unchanged.status_code == 200, unchanged.text
+    assert unchanged.json()['allowed_destinations'] is None
+
+
 def test_role_downgrade_revokes_sessions_and_preserves_gateway_policy(tmp_path):
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey

@@ -11,7 +11,7 @@ const elements = {
   logout: $("#logout-button"), profileState: $("#profile-state"), profileContent: $("#profile-content"), networkList: $("#network-list"),
   usersState: $("#users-state"), usersContent: $("#users-content"), usersBody: $("#users-body"), auditState: $("#audit-state"), connectionsPage: $("#connections-page"), connectionsState: $("#connections-state"), connectionsContent: $("#connections-content"),
   auditContent: $("#audit-content"), auditBody: $("#audit-body"), auditPrev: $("#audit-prev"), auditNext: $("#audit-next"), auditPageLabel: $("#audit-page-label"),
-  userDialog: $("#user-dialog"), userForm: $("#user-form"), userFormError: $("#user-form-error"), managedUsername: $("#managed-username"),
+  userDialog: $("#user-dialog"), userForm: $("#user-form"), userFormError: $("#user-form-error"), allowedDestinations: $("#allowed-destinations"), denyDestinations: $("#deny-destinations"), managedUsername: $("#managed-username"),
   managedPassword: $("#managed-password"), editingUsername: $("#editing-username"), passwordHint: $("#password-hint"), userDialogTitle: $("#user-dialog-title"), saveUser: $("#save-user")
 };
 
@@ -511,7 +511,9 @@ function renderUsers() {
     roleLabel.append(document.createTextNode(roleText(user.role, user.protected))); role.append(roleLabel);
     const networks = document.createElement("td");
     const tags = textElement("div", "", "permission-tags");
-    tags.append(...user.networks.map(networkTag)); networks.append(tags);
+    tags.append(...user.networks.map(networkTag));
+    if (Array.isArray(user.allowed_destinations)) tags.append(textElement("span", user.allowed_destinations.length ? `精确 ${user.allowed_destinations.length} 项` : "精确范围：拒绝", "permission-tag destination-tag"));
+    networks.append(tags);
     const status = document.createElement("td");
     status.append(statusBadge(user.active ? "启用" : "已停用", user.active ? "active" : "inactive"));
     const actions = textElement("td", "", "table-actions");
@@ -538,6 +540,9 @@ async function openUserDialog(user = null, focusNetworks = false) {
   elements.userForm.reset(); clearError(elements.userFormError);
   elements.editingUsername.value = user?.username || ""; elements.managedUsername.disabled = Boolean(user); elements.managedUsername.value = user?.username || "";
   elements.managedPassword.required = !user; elements.passwordHint.textContent = user ? "（留空则不修改）" : "（至少 10 位）";
+  elements.allowedDestinations.value = Array.isArray(user?.allowed_destinations) ? user.allowed_destinations.join("\n") : "";
+  elements.denyDestinations.checked = Array.isArray(user?.allowed_destinations) && user.allowed_destinations.length === 0;
+  elements.allowedDestinations.disabled = elements.denyDestinations.checked;
   elements.userDialogTitle.textContent = user ? `编辑账户：${user.username}` : "新建账户";
   elements.saveUser.dataset.label = user ? "保存修改" : "创建账户"; elements.saveUser.textContent = elements.saveUser.dataset.label;
   if (user) document.querySelector(`input[name="managed-role"][value="${user.role}"]`).checked = true;
@@ -572,7 +577,10 @@ function selectedNetworks() { return [...$("#network-choices").querySelectorAll(
 async function submitUser(event) {
   event.preventDefault(); clearError(elements.userFormError); const isEdit = Boolean(elements.editingUsername.value); const networks = selectedNetworks();
   if (!elements.userForm.reportValidity()) return; if (networks.length === 0) { showError(elements.userFormError, "至少选择一个授权网络。"); return; }
-  const role = document.querySelector("input[name='managed-role']:checked").value; const password = elements.managedPassword.value; const payload = { role, networks };
+  const role = document.querySelector("input[name='managed-role']:checked").value; const password = elements.managedPassword.value;
+  const destinationText = elements.allowedDestinations.value.trim();
+  const allowed_destinations = elements.denyDestinations.checked ? [] : (destinationText ? destinationText.split(/[\n,]+/).map((value) => value.trim()).filter(Boolean) : null);
+  const payload = { role, networks, allowed_destinations };
   if (password) payload.password = password;
   if (!isEdit) { payload.username = elements.managedUsername.value.trim(); if (!password) { showError(elements.userFormError, "新建账户必须设置密码。"); return; } }
   setBusy(elements.saveUser, true, isEdit ? "正在保存…" : "正在创建…");
@@ -645,6 +653,7 @@ $("#close-network-dialog").addEventListener("click", () => $("#network-dialog").
 $("#cancel-network").addEventListener("click", () => $("#network-dialog").close());
 $("#network-form").addEventListener("submit", submitNetwork);
 document.querySelectorAll("input[name='managed-role']").forEach((input) => input.addEventListener("change", syncNetworkChoices));
+elements.denyDestinations.addEventListener("change", () => { elements.allowedDestinations.disabled = elements.denyDestinations.checked; if (elements.denyDestinations.checked) elements.allowedDestinations.value = ""; });
 $("#refresh-audit").addEventListener("click", () => { state.auditCursors = [null]; state.auditIndex = 0; loadAudit(); });
 $("#open-create-user").addEventListener("click", () => openUserDialog());
 $("#close-user-dialog").addEventListener("click", () => elements.userDialog.close());

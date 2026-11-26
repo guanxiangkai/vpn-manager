@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, IPvAnyAddress, SecretStr, field_validator, model_validator
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, IPvAnyAddress, SecretStr, field_validator, model_validator
+
+from .destination_policy import normalize_destinations
 
 Network = Literal["home", "work"]
 Role = Literal["admin", "user"]
+DestinationGrants = Annotated[list[str] | None, AfterValidator(normalize_destinations)]
 
 
 class StrictModel(BaseModel):
@@ -23,6 +26,7 @@ class UserCreate(StrictModel):
     password: SecretStr = Field(min_length=10, max_length=256)
     role: Role
     networks: list[Network] = Field(min_length=1, max_length=2)
+    allowed_destinations: DestinationGrants = None
 
     @field_validator("networks")
     @classmethod
@@ -37,6 +41,7 @@ class UserUpdate(StrictModel):
     role: Role | None = None
     networks: list[Network] | None = Field(default=None, min_length=1, max_length=2)
     active: bool | None = None
+    allowed_destinations: DestinationGrants = None
 
     @field_validator("networks")
     @classmethod
@@ -50,6 +55,7 @@ class UserView(StrictModel):
     username: str
     role: Role
     networks: list[Network]
+    allowed_destinations: DestinationGrants = None
     active: bool
     protected: bool = False
     created_at: datetime

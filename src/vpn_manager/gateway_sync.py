@@ -20,12 +20,14 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.exceptions import InvalidTag
 
+from .destination_policy import normalize_destinations
 from .store import Store
 
 MAX_MESSAGE_BYTES = 16 * 1024
 SOCKET_TIMEOUT_SECONDS = 10
 PROTOCOL_INFO = b"vpn-manager-gateway-v1"
 _NETWORKS = {"home", "work"}
+_DESTINATIONS_OMITTED = object()
 _STATES = {"applied", "pending", "failed", "superseded", "not_provisioned"}
 
 
@@ -178,12 +180,15 @@ class GatewayClient:
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, GatewayUnavailable):
             raise GatewayUnavailable() from None
 
-    def apply_account(self, operation_id: str, username: str, generation: int, active: bool, networks: list[str], credential_envelope: dict[str, object] | None) -> dict[str, object]:
+    def apply_account(self, operation_id: str, username: str, generation: int, active: bool, networks: list[str], credential_envelope: dict[str, object] | None, *, allowed_destinations: object = _DESTINATIONS_OMITTED) -> dict[str, object]:
         if uuid.UUID(hex=operation_id).hex != operation_id or not isinstance(active, bool) or not isinstance(networks, list) or len(networks) != len(set(networks)) or not set(networks).issubset(_NETWORKS) or (active and not networks):
             raise ValueError("无效网关请求")
         if credential_envelope is not None:
             _validate_envelope(credential_envelope)
-        reply = self._request({"action": "apply_account", "operation_id": operation_id, "username": _validate_username(username), "generation": _validate_generation(generation), "active": active, "networks": networks, "credential_envelope": credential_envelope})
+        request = {"action": "apply_account", "operation_id": operation_id, "username": _validate_username(username), "generation": _validate_generation(generation), "active": active, "networks": networks, "credential_envelope": credential_envelope}
+        if allowed_destinations is not _DESTINATIONS_OMITTED:
+            request["allowed_destinations"] = normalize_destinations(allowed_destinations)
+        reply = self._request(request)
         allowed = {"operation_id", "username", "generation", "state", "code"}
         if set(reply) - allowed or not {"operation_id", "username", "generation", "state"}.issubset(reply) or reply["operation_id"] != operation_id or reply["username"] != username or reply["generation"] != generation or reply["state"] not in _STATES - {"not_provisioned"}:
             raise GatewayUnavailable()
@@ -211,7 +216,8 @@ def run_once(database_path: str, socket_path: str, *, retry_failed: bool = False
     unavailable = False
     for job in store.pending_gateway_jobs():
         try:
-            reply = client.apply_account(job["operation_id"], job["username"], job["generation"], job["active"], job["networks"], job["credential_envelope"])
+            destination_fields = {"allowed_destinations": job["allowed_destinations"]} if "allowed_destinations" in job else {}
+            reply = client.apply_account(job["operation_id"], job["username"], job["generation"], job["active"], job["networks"], job["credential_envelope"], **destination_fields)
         except GatewayUnavailable:
             unavailable = True
             continue
