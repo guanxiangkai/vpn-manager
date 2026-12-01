@@ -1,0 +1,141 @@
+--- a/src/vpn_manager/gateway_agent.py
++++ b/src/vpn_manager/gateway_agent.py
+@@ -56,7 +56,8 @@
+     return [str(network) for network in sorted(selected)]
+ 
+ 
+-def cloud_input_grant(settings: dict[str, Any], account: dict[str, Any]) -> tuple[str, list[int]] | None:
++def cloud_input_grant(settings: dict[str, Any], account: dict[str, Any], *,
++                      home_ingress: bool = False) -> tuple[str, list[int]] | None:
+     if "cloud" not in account["networks"]:
+         return None
+     target = settings.get("cloud_input")
+@@ -75,6 +76,8 @@
+         return None
+     services = normalize_services(account.get("allowed_services"))
+     permitted = set(ports)
++    if not home_ingress:
++        permitted.discard(22)
+     if services is not None:
+         selected = set()
+         for service in services:
+@@ -88,7 +91,8 @@
+     return (host, sorted(permitted)) if permitted else None
+ 
+ 
+-def split_selectors(settings: dict[str, Any], account: dict[str, Any]) -> list[str]:
++def split_selectors(settings: dict[str, Any], account: dict[str, Any], *,
++                    home_ingress: bool = False) -> list[str]:
+     selectors = [settings["management_ip"] + "/32"]
+     services = normalize_services(account.get("allowed_services"))
+     for path in configured_paths(settings, account):
+@@ -99,7 +103,7 @@
+                             if not requires_service or rule["protocol"] != "any"]
+             ranges = selected_destinations(ranges, destinations)
+         selectors.extend(ranges)
+-    cloud = cloud_input_grant(settings, account)
++    cloud = cloud_input_grant(settings, account, home_ingress=home_ingress)
+     if cloud:
+         selectors.append(cloud[0])
+     return list(dict.fromkeys(selectors))
+@@ -351,7 +355,7 @@
+         if not ingress and home_enabled(self.settings, account):
+             local_ts = ["0.0.0.0/0"]
+         else:
+-            local_ts = split_selectors(self.settings, account)
++            local_ts = split_selectors(self.settings, account, home_ingress=ingress is not None)
+         # 每个用户只能匹配其已验证 EAP 身份，不能按可伪造的 IKE ID 分配权限。
+         connection = {
+             "version": "2", "local_addrs": local_addrs,
+@@ -452,6 +456,15 @@
+                 f"add rule inet {self.table} {self.forward_chain} ip saddr {HOME_INGRESS_POOL} drop",
+                 f"add rule inet {self.table} {self.forward_chain} ip daddr {HOME_INGRESS_POOL} drop",
+             ])
++        cloud = self.settings.get("cloud_input")
++        if cloud and 22 in cloud["tcp_ports"]:
++            address = ipaddress.IPv4Address(cloud["destination"])
++            interfaces = {path["interface"] for site in self.settings["networks"].values()
++                          for path in (site, *site.get("explicit_paths", []))}
++            # A site tunnel alone does not authenticate the personal IKEv2 account.
++            for interface in sorted(interfaces):
++                result.append(f'add rule inet {self.table} {self.input_chain} iifname "{interface}" '
++                              f'ip daddr {address}/32 tcp dport 22 counter drop')
+         return "\n".join(result) + "\n"
+ 
+     def append_account_rules(self, result: list[str], account: dict[str, Any], permitted: bool,
+@@ -461,12 +474,19 @@
+         prefix_out = f"ipsec out reqid {reqid} ip daddr {pool}"
+         if permitted:
+             result.append(f"add rule inet {self.table} {self.input_chain} {prefix_in} ip daddr {self.settings['management_ip']} tcp dport {self.settings['management_port']} accept")
+-            cloud = cloud_input_grant(self.settings, account)
++            cloud = cloud_input_grant(self.settings, account, home_ingress=ingress)
+             if cloud:
+                 address, ports = cloud
+-                portset = ", ".join(map(str, ports))
+-                result.append(f"add rule inet {self.table} {self.input_chain} {prefix_in} "
+-                              f"ip daddr {address} tcp dport {{ {portset} }} counter accept")
++                rule = f"add rule inet {self.table} {self.input_chain} {prefix_in} "
++                other_ports = ", ".join(str(port) for port in ports if port != 22)
++                if other_ports:
++                    result.append(rule + f"ip daddr {address} tcp dport {{ {other_ports} }} counter accept")
++                if 22 in ports and ingress and self.home_ingress:
++                    # Match the authenticated SA and its home tunnel endpoints after decapsulation.
++                    home = self.home_ingress
++                    result.append(rule + f"ipsec in ip saddr {home.remote_address} "
++                                  f"ipsec in ip daddr {home.local_address} "
++                                  f"ip daddr {address} tcp dport 22 counter accept")
+             grants = account.get("allowed_destinations")
+             services = normalize_services(account.get("allowed_services"))
+             for net in configured_paths(self.settings, account):
+--- a/tests/test_gateway_agent.py
++++ b/tests/test_gateway_agent.py
+@@ -226,7 +226,7 @@
+     assert gateway_agent.split_selectors(settings, account) == ["10.77.60.1/32", *expected]
+ 
+ 
+-def test_cloud_input_uses_identity_and_both_ingresses_with_only_approved_tcp_ports():
++def test_cloud_ssh_requires_the_personal_home_ike_sa():
+     settings = {
+         "management_ip": "10.77.60.1", "management_port": 8443, "local_address": "192.0.2.1",
+         "home_ingress": {"local_address": "10.77.49.1", "remote_address": "10.77.49.2"},
+@@ -240,16 +240,35 @@
+     accounts = {identity: account, "member": ordinary}
+     assert gateway_agent.split_selectors(settings, account) == ["10.77.60.1/32", "192.168.0.169/32"]
+     assert gateway_agent.split_selectors(settings, ordinary) == ["10.77.60.1/32"]
+-    rules = [line for line in firewall.rules(accounts, set()).splitlines() if "192.168.0.169" in line]
+-    assert len(rules) == 2
++    generated = firewall.rules(accounts, set()).splitlines()
++    rules = [line for line in generated if "192.168.0.169" in line and line.endswith(" accept")]
++    assert len(rules) == 3
+     for pool, reqid in [(account["pool"], account["reqid"]), firewall.home_ingress.allocation(account)]:
+         assert any(f"vpn_manager_input ipsec in reqid {reqid} ip saddr {pool} "
+-                   "ip daddr 192.168.0.169/32 tcp dport { 22, 8443 } counter accept" in line for line in rules)
+-    assert "192.168.0.169" not in firewall.rules(accounts, {identity})
++                   "ip daddr 192.168.0.169/32 tcp dport { 8443 } counter accept" in line for line in rules)
++    home_pool, home_reqid = firewall.home_ingress.allocation(account)
++    assert [line for line in rules if "dport 22 " in line] == [
++        f"add rule inet {firewall.table} vpn_manager_input ipsec in reqid {home_reqid} ip saddr {home_pool} "
++        "ipsec in ip saddr 10.77.49.2 ipsec in ip daddr 10.77.49.1 "
++        "ip daddr 192.168.0.169/32 tcp dport 22 counter accept"
++    ]
++    drop = (f'add rule inet {firewall.table} vpn_manager_input iifname "tun-home" '
++            'ip daddr 192.168.0.169/32 tcp dport 22 counter drop')
++    assert generated.index(drop) > max(generated.index(line) for line in rules)
++    assert not any("192.168.0.169" in line and line.endswith(" accept")
++                   for line in firewall.rules(accounts, {identity}).splitlines())
+     account["allowed_services"] = [{"destination": "192.168.0.169", "protocol": "tcp", "ports": [22, 443]}]
+-    assert gateway_agent.cloud_input_grant(settings, account) == ("192.168.0.169/32", [22])
++    assert gateway_agent.cloud_input_grant(settings, account) is None
++    assert gateway_agent.cloud_input_grant(settings, account, home_ingress=True) == ("192.168.0.169/32", [22])
++    assert "192.168.0.169/32" not in gateway_agent.split_selectors(settings, account)
++    assert "192.168.0.169/32" in gateway_agent.split_selectors(settings, account, home_ingress=True)
++    assert gateway_agent.cloud_input_grant(settings, ordinary, home_ingress=True) is None
++    no_home = gateway_agent.NftFirewall({k: v for k, v in settings.items() if k != "home_ingress"})
++    assert not any("192.168.0.169" in line and line.endswith(" accept")
++                   for line in no_home.rules(accounts, set()).splitlines())
+     account["allowed_destinations"] = ["192.168.3.4/32"]
+     assert gateway_agent.cloud_input_grant(settings, account) is None
++    assert gateway_agent.cloud_input_grant(settings, account, home_ingress=True) is None
+     assert "192.168.0.169/32" not in gateway_agent.split_selectors(settings, account)
+ 
+ 
