@@ -214,7 +214,7 @@ def test_admin_live_connections_refreshes_and_adapts_to_narrow_screens(context, 
     expect(page.locator("#connections-sampled")).to_have_attribute("datetime", "2026-01-01T00:06:00Z")
 
 
-def test_role_selection_preserves_both_vpn_grants(context, live_env):
+def test_role_selection_preserves_all_vpn_grants(context, live_env):
     page = context.new_page()
     _login(page, live_env, ADMIN)
     page.locator('.nav-item[data-page="users"]').click()
@@ -225,7 +225,10 @@ def test_role_selection_preserves_both_vpn_grants(context, live_env):
     ordinary = page.locator('input[name="managed-role"][value="user"]')
     administrator = page.locator('input[name="managed-role"][value="admin"]')
     expect(ordinary).to_be_checked()
+    proxy = page.locator('#network-choices input[value="proxy"]')
     expect(work).to_be_checked()
+    expect(proxy).not_to_be_checked()
+    proxy.check()
     home.check()
     administrator.check()
     ordinary.check()
@@ -233,6 +236,40 @@ def test_role_selection_preserves_both_vpn_grants(context, live_env):
     expect(work).to_be_checked()
     expect(home).to_be_enabled()
     expect(work).to_be_enabled()
+    expect(proxy).to_be_checked()
+    expect(proxy).to_be_enabled()
+
+
+def test_proxy_only_does_not_grant_private_networks(context, live_env):
+    page = context.new_page()
+    _login(page, live_env, ADMIN)
+    page.locator('.nav-item[data-page="users"]').click()
+    page.locator("#open-create-user").click()
+    page.locator("#managed-username").fill("proxyfixture")
+    page.locator("#managed-password").fill("vpn-test-proxy-fixture")
+    work = page.locator('#network-choices input[value="work"]')
+    proxy = page.locator('#network-choices input[value="proxy"]')
+    private_scope = page.locator(".destination-grants-field")
+    expect(private_scope).to_be_visible()
+    page.locator("#allowed-destinations").fill("192.168.3.6")
+    proxy.check()
+    work.uncheck()
+    expect(private_scope).to_be_hidden()
+    expect(page.locator("#network-choices-hint")).to_contain_text("仅代理")
+    with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/api/admin/users")) as saved:
+        page.locator("#save-user").click()
+    assert saved.value.post_data_json["networks"] == ["proxy"]
+    assert saved.value.post_data_json["allowed_destinations"] is None
+    row = page.locator("#users-body tr").filter(has_text="proxyfixture")
+    expect(row.locator(".network-tag.proxy")).to_have_text("代理")
+    row.get_by_role("button", name="编辑账户 proxyfixture").click()
+    expect(proxy).to_be_checked()
+    expect(work).not_to_be_checked()
+    expect(page.locator('#network-choices input[value="home"]')).not_to_be_checked()
+    expect(private_scope).to_be_hidden()
+    work.check()
+    expect(private_scope).to_be_visible()
+    expect(page.locator("#allowed-destinations")).to_have_value("")
 
 
 def test_member_can_read_own_access_overview(context, live_env):

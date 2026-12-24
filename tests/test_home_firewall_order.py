@@ -20,7 +20,7 @@ class FirewallOrderTest(unittest.TestCase):
                     "home_internet": {"enabled": True, "dns": ["192.0.2.53"]}}
         firewall = NftFirewall(settings)
         firewall.rules = lambda accounts, quarantined: "RULES:" + ",".join(sorted(quarantined))
-        firewall.egress = SimpleNamespace(configured=True, sync=lambda accounts, quarantined: events.append("egress"))
+        firewall.egress = SimpleNamespace(configured=True, sync=lambda accounts, quarantined, before_change: (before_change({"198.51.100.64/28"}), events.append("egress")))
         ruleset = {"nftables": [{"chain": {"family": "inet", "table": "pve2_vpn", "name": "input"}},
                                  {"chain": {"family": "inet", "table": "pve2_vpn", "name": "forward"}}]}
 
@@ -42,7 +42,7 @@ class FirewallOrderTest(unittest.TestCase):
         events = []
         settings = {"management_ip": "198.18.0.2", "management_port": 8443, "networks": {"home": {"interface": "home"}}, "home_internet": {"enabled": True, "dns": ["192.0.2.53"]}}
         firewall = NftFirewall(settings); firewall.rules = lambda accounts, quarantined: "RULES"
-        firewall.egress = SimpleNamespace(configured=True, sync=lambda *_: (_ for _ in ()).throw(RuntimeError("route")))
+        firewall.egress = SimpleNamespace(configured=True, sync=lambda *_, before_change: (before_change(set()), (_ for _ in ()).throw(RuntimeError("route"))))
         firewall.command = lambda args, data=None: (events.append((args, data)) or SimpleNamespace(stdout=json.dumps({"nftables": [{"chain": {"family": "inet", "table": "pve2_vpn", "name": "input"}}, {"chain": {"family": "inet", "table": "pve2_vpn", "name": "forward"}}]}) if args[:3] == ["-j", "list", "ruleset"] else ""))
         with self.assertRaises(RuntimeError): firewall.install({}, set())
         self.assertEqual(sum(1 for args, _ in events if args == ["-f", "-"]), 1)

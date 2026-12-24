@@ -47,7 +47,7 @@ def test_new_environment_is_draft_and_cannot_be_granted(setup):
     assert response.status_code == 201
     draft = response.json()
     assert draft["state"] == "draft" and draft["id"].startswith("net-")
-    assert len(client.get("/api/admin/networks").json()) == 3
+    assert len(client.get("/api/admin/networks").json()) == 4
     assert len(client.get("/api/networks").json()) == 2
     assert client.patch("/api/admin/users/adminone", headers=headers, json={"networks": [draft["id"]]}).status_code == 422
     assert client.post("/api/admin/networks", headers=headers, json={"name": "分支机构"}).status_code == 409
@@ -90,4 +90,36 @@ def test_v6_additive_migration_preserves_accounts_sessions_and_permissions(setup
         assert connection.execute("SELECT value FROM schema_metadata WHERE key='schema_version'").fetchone()[0] == str(SCHEMA_VERSION)
         assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     assert client.get("/api/auth/me").status_code == 200
-    assert len(store.list_networks()) == 2
+    assert len(store.list_networks()) == 3
+
+
+def test_v8_proxy_migration_is_atomic_and_preserves_sessions_and_existing_roles(setup):
+    path, client, headers = setup
+    with sqlite3.connect(path) as c:
+        c.execute("DELETE FROM network_catalog WHERE id='proxy'")
+        c.execute("UPDATE schema_metadata SET value='8' WHERE key='schema_version'")
+        c.execute("ALTER TABLE user_networks RENAME TO fixture")
+        c.execute("""CREATE TABLE user_networks (username TEXT NOT NULL REFERENCES users(username)
+            ON DELETE CASCADE, network TEXT NOT NULL CHECK(network IN ('home','work')), PRIMARY KEY(username,network))""")
+        c.execute("INSERT INTO user_networks SELECT * FROM fixture")
+        c.execute("DROP TABLE fixture")
+        c.execute("INSERT INTO network_catalog VALUES ('net-aaa','代理','','draft',1,'a','a')")
+        c.execute("CREATE INDEX legacy_idx ON user_networks(network)")
+    store = Store(path)
+    with pytest.raises(RuntimeError):
+        store.initialize()
+    with sqlite3.connect(path) as c:
+        assert c.execute("SELECT value FROM schema_metadata WHERE key='schema_version'").fetchone() == ('8',)
+        assert c.execute("SELECT count(*) FROM network_catalog WHERE id='proxy'").fetchone() == (0,)
+        c.execute("DROP INDEX legacy_idx")
+    store.initialize()
+    store.initialize()
+    assert store.find_user("member")["networks"] == ["work"]
+    assert store.find_user("adminone")["networks"] == ["home", "work"]
+    assert not store.pending_gateway_jobs()
+    assert client.get("/api/auth/me").status_code == 200
+    assert client.patch("/api/admin/users/member", headers=headers, json={"networks": ["proxy"]}).status_code == 200
+    assert [row['id'] for row in store.list_networks("member")] == ["proxy"]
+    with sqlite3.connect(path) as c:
+        assert c.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert c.execute("SELECT name FROM network_catalog WHERE id='net-aaa'").fetchone() == ("代理",)

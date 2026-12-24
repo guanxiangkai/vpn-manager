@@ -218,8 +218,17 @@ def test_home_alias_and_real_ip_are_independent_under_custom_grants():
     rules = firewall.rules(accounts, set())
     assert "ip daddr { 10.77.50.25/32 } dnat ip prefix" in rules
     assert "ip daddr { 192.168.50.0/24 } ct original ip daddr { 10.77.50.25/32 }" in rules
-    assert '192.168.0.0/16' in rules
+    assert '192.168.0.0/16' not in rules  # home alone cannot enable public egress
     accounts["homeuser"]["allowed_destinations"] = ["192.168.50.25/32"]
     rules = firewall.rules(accounts, set())
     assert "dnat ip prefix" not in rules
     assert "ip daddr { 192.168.50.25/32 } ct original ip daddr { 192.168.50.25/32 }" in rules
+
+def test_existing_applied_tunnel_not_interrupted_on_restore(agent):
+    gateway, driver, events = agent
+    gateway.apply(request())
+    driver.matches = lambda username, account: True
+    events.clear()
+    gateway.restore()
+    assert not any(ev[0] in {"unload", "terminate", "load"} for ev in events)
+    assert gateway.status("adminone")["state"] == "applied"

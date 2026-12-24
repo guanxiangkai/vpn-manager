@@ -32,6 +32,8 @@ class ProjectionError(Exception):
 
 def configured_paths(settings: dict[str, Any], account: dict[str, Any]):
     for network in account["networks"]:
+        if network == "proxy":
+            continue
         path = settings["networks"][network]
         yield path
         if account.get("allowed_destinations") is not None:
@@ -156,7 +158,7 @@ def check_request(request: object) -> dict[str, Any]:
     if type(generation) is not int or not 1 <= generation < 2**53 or type(request["active"]) is not bool:
         raise ProjectionError("invalid_request")
     networks = request["networks"]
-    if (not isinstance(networks, list) or any(n not in ("home", "work") for n in networks)
+    if (not isinstance(networks, list) or any(n not in ("home", "work", "proxy") for n in networks)
             or len(networks) != len(set(networks)) or (request["active"] and not networks)):
         raise ProjectionError("invalid_request")
     destinations = request.get("allowed_destinations")
@@ -168,6 +170,61 @@ def check_request(request: object) -> dict[str, Any]:
     if request["credential_envelope"] is not None and not isinstance(request["credential_envelope"], dict):
         raise ProjectionError("invalid_request")
     return request
+
+
+def validate_ingress(settings):
+    ingress = settings.get("home_ingress")
+    if not ingress and not settings.get("home_internet", {}).get("enabled"):
+        return
+    try:
+        local = ipaddress.IPv4Address(ingress["local_address"])
+        remote = ipaddress.IPv4Address(ingress["remote_address"])
+        if local == remote or str(local) == settings["local_address"]:
+            raise ValueError()
+        if not all(a.is_private and not a.is_loopback and not a.is_unspecified
+                   and not a.is_reserved and not a.is_link_local for a in (local, remote)):
+            raise ValueError()
+        if settings.get("home_internet", {}).get("enabled"):
+            dns = settings["home_internet"].get("dns", [])
+            if any(not ipaddress.IPv4Address(ip).is_global or ipaddress.IPv4Address(ip).is_multicast for ip in dns):
+                raise ValueError()
+            if proxy_source(settings) in (str(local), str(remote)):
+                raise ValueError()
+    except (TypeError, ValueError, KeyError) as error:
+        raise ProjectionError("invalid_home_ingress") from error
+
+
+def home_account(account):
+    """Trusted home ingress has a separate pool, no public exit and no hairpin."""
+    i = account["index"]
+    if type(i) is not int or not 0 <= i < 1024:
+        raise ProjectionError("invalid_ingress_index")
+    base = int(ipaddress.IPv4Address("10.77.128.0"))
+    return {**account, "pool": str(ipaddress.IPv4Network((base + 16*i, 28))),
+            "reqid": 62001 + i, "networks": [n for n in account["networks"] if n == "work"],
+            "no_management": not set(account["networks"]).intersection({"home", "work"})}
+
+
+def selectors(settings, account):
+    if home_enabled(settings, account):
+        return ["0.0.0.0/0"]
+    # A non-routable service selector keeps idle home sessions off the default
+    # route. The input chain still denies management to proxy-only accounts.
+    values = [settings["management_ip"] + "/32"]
+    for path in configured_paths(settings, account):
+        values.extend(selected_destinations(path["selectors"], account.get("allowed_destinations")))
+    return list(dict.fromkeys(values))
+
+
+def proxy_source(settings):
+    home = settings["networks"]["home"]
+    try:
+        source = ipaddress.IPv4Address(settings["home_internet"]["proxy_snat"])
+        if str(source) == home["snat"] or not source.is_private or source.is_loopback or source.is_link_local or source.is_reserved or source.is_unspecified:
+            raise ValueError()
+    except (KeyError, ValueError) as error:
+        raise ProjectionError("invalid_proxy_source") from error
+    return str(source)
 
 
 class ViciDriver:
@@ -198,8 +255,16 @@ class ViciDriver:
     def name(username: str) -> str:
         return "account-" + username
 
+    def names(self, username):
+        yield self.name(username)
+        if self.settings.get("home_ingress"):
+            yield "home-" + self.name(username)
+
     def forget(self, username: str) -> None:
-        name = self.name(username)
+        for name in self.names(username):
+            self._forget(name)
+
+    def _forget(self, name):
         with self.session() as session:
             connections = session.get_conns().get("conns", [])
             if name.encode() in connections:
@@ -209,7 +274,10 @@ class ViciDriver:
                 session.unload_shared({"id": name})
 
     def terminate(self, username: str) -> None:
-        name = self.name(username)
+        for name in self.names(username):
+            self._terminate(name)
+
+    def _terminate(self, name):
         with self.session() as session:
             # 清除账户全部 IKE SA；不触碰旧证书连接或其他账户。
             sas = list(session.list_sas({"ike": name}))
@@ -220,23 +288,54 @@ class ViciDriver:
                     list(session.terminate({"ike-id": value["uniqueid"], "timeout": "1500", "force": "yes"}))
             if any(name in item for item in session.list_sas({"ike": name})):
                 raise ProjectionError("account_sa_remains")
+            # Remove old DNS attributes only after the last lease is gone.
+            if name in session.get_pools():
+                session.unload_pool({"name": name})
+
+    def matches(self, username, account):
+        # Never reuse an old home-derived full tunnel after grant migration.
+        with self.session() as session:
+            keys = set(session.get_shared().get("keys", []))
+            pools = session.get_pools()
+            for name in self.names(username):
+                target = home_account(account) if name.startswith("home-") else account
+                if name.encode() not in keys or name not in pools:
+                    return False
+                subnet = ipaddress.IPv4Network(target["pool"])
+                if pools[name].get("base") != str(next(subnet.hosts())).encode():
+                    return False
+                entries = [e[name] for e in session.list_conns() if name in e]
+                if len(entries) != 1:
+                    return False
+                conn = entries[0]
+                auth = [v for k,v in conn.items() if k.startswith("remote") and isinstance(v,dict)]
+                child = conn.get("children", {}).get(name + "-net", {})
+                if (len(auth) != 1 or auth[0].get("eap_id") != username.encode()
+                        or set(child.get("local-ts", [])) != {x.encode() for x in selectors(self.settings,target)}):
+                    return False
+        return True
 
     def load(self, username: str, account: dict[str, Any]) -> None:
-        name = self.name(username)
-        local_ts = [self.settings["management_ip"] + "/32"]
-        destinations = account.get("allowed_destinations")
-        if home_enabled(self.settings, account):
-            local_ts = ["0.0.0.0/0"]
-        else:
-            for path in configured_paths(self.settings, account):
-                local_ts.extend(selected_destinations(path["selectors"], destinations))
-            local_ts = list(dict.fromkeys(local_ts))
-        # 每个用户只能匹配其已验证 EAP 身份，不能按可伪造的 IKE ID 分配权限。
+        ingress = self.settings.get("home_ingress")
+        if "proxy" in account["networks"]:
+            if not home_enabled(self.settings, account) and not set(account["networks"]) & {"home", "work"}:
+                raise ProjectionError("proxy_path_not_ready")
+            if home_enabled(self.settings, account):
+                validate_ingress(self.settings)
+        self._load_path(username, account)
+        if ingress:
+            self._load_path(username, home_account(account), ingress)
+
+    def _load_path(self, username, account, ingress=None):
+        name = ("home-" if ingress else "") + self.name(username)
+        local_ts = selectors(self.settings, account)
+        local_address = ingress["local_address"] if ingress else self.settings["local_address"]
+        remote_address = ingress["remote_address"] if ingress else "%any"
         connection = {
-            "version": "2", "local_addrs": [self.settings["local_address"]],
-            "remote_addrs": ["%any"], "pools": [name], "unique": "never",
+            "version": "2", "local_addrs": [local_address],
+            "remote_addrs": [remote_address], "pools": [name], "unique": "never",
             "proposals": ["aes256gcm16-prfsha384-ecp384", "aes256-sha256-ecp256", "aes256-sha256-modp2048"],
-            "mobike": "yes", "encap": "yes", "fragmentation": "yes", "send_cert": "always",
+            "mobike": "no" if self.settings.get("home_ingress") else "yes", "encap": "yes", "fragmentation": "yes", "send_cert": "always",
             "dpd_delay": "30s", "rekey_time": "4h", "reauth_time": "0s",
             "local": {"auth": "pubkey", "id": self.settings["server_identity"],
                       "certs": [Path(self.settings["server_certificate"]).read_bytes()]},
@@ -299,12 +398,16 @@ class NftFirewall:
         result = [f"flush chain inet {self.table} {self.input_chain}",
                   f"flush chain inet {self.table} {self.forward_chain}",
                   f"flush chain ip {self.nat_table} prerouting", f"flush chain ip {self.nat_table} postrouting"]
-        for username, account in sorted(accounts.items()):
+        paths = list(sorted(accounts.items()))
+        if self.settings.get("home_ingress"):
+            paths += [(u, home_account(a)) for u, a in paths]
+        for username, account in paths:
             pool, reqid = account["pool"], account["reqid"]
             prefix_in = f"ipsec in reqid {reqid} ip saddr {pool}"
             prefix_out = f"ipsec out reqid {reqid} ip daddr {pool}"
             if account["active"] and username not in quarantined:
-                result.append(f"add rule inet {self.table} {self.input_chain} {prefix_in} ip daddr {self.settings['management_ip']} tcp dport {self.settings['management_port']} accept")
+                if not account.get("no_management") and set(account["networks"]).intersection({"home", "work"}):
+                    result.append(f"add rule inet {self.table} {self.input_chain} {prefix_in} ip daddr {self.settings['management_ip']} tcp dport {self.settings['management_port']} accept")
                 grants = account.get("allowed_destinations")
                 for net in configured_paths(self.settings, account):
                     direct = selected_destinations(net["forward_destinations"], grants)
@@ -330,7 +433,7 @@ class NftFirewall:
                     result.extend([
                         f'add rule inet {self.table} {self.forward_chain} {prefix_in} ip daddr != {{ {public} }} oifname "{home["interface"]}" accept',
                         f'add rule inet {self.table} {self.forward_chain} {prefix_out} ip saddr != {{ {public} }} iifname "{home["interface"]}" ct state established,related accept',
-                        f'add rule ip {self.nat_table} postrouting ip saddr {pool} ip daddr != {{ {public} }} oifname "{home["interface"]}" snat to {home["snat"]}',
+                        f'add rule ip {self.nat_table} postrouting ip saddr {pool} ip daddr != {{ {public} }} oifname "{home["interface"]}" snat to {proxy_source(self.settings)}',
                     ])
             # 未通过 reqid+源地址双重验证的流量，以及降权前遗留的连接，都在 established 规则前拒绝。
             for condition in (f"ipsec in reqid {reqid}", f"ip saddr {pool}"):
@@ -370,16 +473,27 @@ class NftFirewall:
                 commands.append(f'insert rule inet {self.table} {base} jump {target} comment "{comment}"')
         batch = "\n".join(commands + [self.rules(accounts, quarantined)])
         self.command(["--check", "-f", "-"], batch)
-        if self.egress.configured:
-            # 路由操作不具备事务性；先隔离全部托管池，失败也不会保留旧授权。
-            blocked = "\n".join(commands + [self.rules(accounts, set(accounts))])
+        if not self.egress.configured:
+            self.command(["-f", "-"], batch)
+            return
+
+        # Apply revocations first, even if route validation subsequently fails.
+        initialized = False
+        def block(changed):
+            nonlocal initialized
+            changed_users = {u for u, a in accounts.items() if a["pool"] in changed}
+            blocked = self.rules(accounts, quarantined | changed_users)
+            if not initialized:
+                blocked = "\n".join(commands + [blocked])
             self.command(["--check", "-f", "-"], blocked)
             self.command(["-f", "-"], blocked)
-            self.egress.sync(accounts, quarantined)
-            # 链已由隔离批次创建；仅在规则精确回读后开放目标权限。
-            self.command(["-f", "-"], self.rules(accounts, quarantined))
-        else:
-            self.command(["-f", "-"], batch)
+            initialized = True
+
+        if quarantined:
+            # Do not release a newly projected account before routing is ready.
+            block({a["pool"] for a in accounts.values() if a.get("state") == "pending"})
+        self.egress.sync(accounts, quarantined, before_change=block)
+        self.command(["-f", "-"], self.rules(accounts, quarantined) if initialized else batch)
 
 
 class GatewayAgent:
@@ -422,6 +536,12 @@ class GatewayAgent:
         old = self.state["accounts"].get(username)
         generation = request["generation"]
         digest = hashlib.sha256(canonical(request)).hexdigest()
+        if (request["active"] and "proxy" in request["networks"]
+                and (not old or generation > old["generation"])
+                and isinstance(self.driver, ViciDriver)):
+            if not self.driver.settings.get("home_internet", {}).get("enabled"):
+                raise ProjectionError("proxy_path_not_ready")
+            validate_ingress(self.driver.settings)
         if old and generation < old["generation"]:
             return {"operation_id": request["operation_id"], "username": username, "generation": generation, "state": "superseded"}
         if old and generation == old["generation"]:
@@ -479,6 +599,7 @@ class GatewayAgent:
             stage = "release"
             self.firewall.install(accounts, quarantined - {username})
             account["state"] = "applied"
+            account["policy_version"] = self.policy_version()
             account.pop("code", None)
         except Exception:
             account["state"] = "pending"
@@ -490,15 +611,31 @@ class GatewayAgent:
                     attempt()
         self.save()
 
+    def policy_version(self):
+        return hashlib.sha256(canonical(["proxy-v1", getattr(self.driver, "settings", {})])).hexdigest()
+
     def restore(self) -> None:
-        for account in self.state["accounts"].values():
-            account["state"] = "pending"
+        accounts = self.state["accounts"]
+        pending = set()
+        version = self.policy_version()
+        for username, account in accounts.items():
+            if not set(account["networks"]) <= {"home", "work", "proxy"}:
+                raise ProjectionError("unrecognized_existing_grant")
+            if account["state"] == "applied" and account.get("policy_version") == version:
+                if not account["active"] or self.driver.matches(username, account):
+                    continue
+            pending.add(username)
+        for username in pending:
+            accounts[username]["state"] = "pending"
         self.save()
-        self.firewall.install(self.state["accounts"], set(self.state["accounts"]))
-        for username in self.state["accounts"]:
+        self.firewall.install(accounts, pending)
+        for username in sorted(pending):
             self.reconcile(username)
-        if any(a["state"] != "applied" for a in self.state["accounts"].values()):
-            raise ProjectionError("startup_projection_failed")
+        # A disabled exit cannot prevent an otherwise healthy LAN account
+        # from reconnecting. Unapplied users stay blocked and retryable.
+        for account in accounts.values():
+            if account["state"] != "applied" and account["networks"] != ["proxy"]:
+                raise ProjectionError("startup_projection_failed")
 
 
 def no_duplicate_keys(pairs):
@@ -591,6 +728,9 @@ def main() -> None:
         if not arguments.config:
             parser.error("需要配置路径")
         settings = json.loads(private_file(arguments.config))
+        validate_ingress(settings)
+        if settings.get("cloud_input") or "cloud" in settings.get("networks", {}):
+            raise ProjectionError("requires_cloud_compatible_gateway")
         validate_explicit_paths(settings)
         private_directory(arguments.state_directory)
         lock = arguments.state_directory / "agent.lock"

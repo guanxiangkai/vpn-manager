@@ -246,3 +246,20 @@ def test_gateway_client_uses_frozen_json_line_apply_contract(tmp_path):
         assert seen == {"action": "apply_account", "operation_id": operation_id, "username": "adminone", "generation": 1, "active": True, "networks": ["home"], "credential_envelope": envelope}
     finally:
         worker.join(timeout=2)
+
+
+def test_proxy_only_bootstrap_queues_exact_grant_and_projects_without_lan(tmp_path, monkeypatch):
+    path = tmp_path / "manager.sqlite3"
+    _, public = key_pair()
+    bootstrap(str(path), [{"username": "proxyuser", "password": "temporary-test-password",
+                           "role": "user", "networks": ["proxy"]}], public)
+    observed = []
+
+    def receive(self, request):
+        observed.append(request)
+        return {**{k: request[k] for k in ("username", "operation_id", "generation")}, "state": "applied"}
+
+    monkeypatch.setattr(GatewayClient, "_request", receive)
+    assert gateway_sync.run_once(str(path), "test.sock") == 0
+    assert len(observed) == 1 and observed[0]["networks"] == ["proxy"]
+    assert observed[0].get("allowed_destinations") is None

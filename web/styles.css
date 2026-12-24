@@ -164,6 +164,7 @@ tbody tr:hover { background: #fbfcfd; }
 .destination-tag { border-color: var(--accent-soft); }
 .network-tag { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 5px; font-size: 12px; background: #edf4fa; color: #537a9a; border: 1px solid #e2ecf5; white-space: nowrap; }
 .network-tag.home { background: #edf7f4; color: #498677; border-color: #dfefe9; }
+.network-tag.proxy, .network-icon.proxy { color: #71559e; background: #f5f1fc; border-color: #e8dff5; }
 .network-tag .icon { width: 12px; height: 12px; }
 .table-actions { white-space: nowrap; padding-left: 14px; padding-right: 14px; }
 .empty-cell { padding: 44px 24px; color: #617583; text-align: center; }
@@ -186,6 +187,7 @@ tbody tr:hover { background: #fbfcfd; }
 .section-heading p { font-size: 12px; color: var(--muted); margin-top: 3px; }
 .count-label { color: #617583; font-size: 12px; }
 .network-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+.network-list:has(.network-icon.proxy) { grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); }
 .network-card { border: 1px solid var(--line); border-radius: var(--radius); background: #fff; overflow: hidden; }
 .network-card-main { display: flex; align-items: flex-start; gap: 15px; padding: 23px; }
 .network-icon { display: grid; place-items: center; width: 44px; height: 44px; color: #4c8b7a; background: #ecf6f1; border: 1px solid #e0eee7; border-radius: 11px; }
@@ -259,6 +261,7 @@ legend { padding: 0; margin-bottom: 9px; }
 .choice:hover { border-color: #abc9ce; background: #fbfdfd; }
 .choice:has(input:checked) { border-color: #79b6bb; background: #f2f9f8; }
 .choice:has(input:disabled) { cursor: default; }
+.network-choices:has(input[value="proxy"]) { grid-template-columns: repeat(auto-fit, minmax(min(100%, 115px), 1fr)); }
 .network-choices .choice > span { overflow-wrap: anywhere; min-width: 0; }
 .choice input { width: 14px; height: 14px; min-height: 0; margin: 3px 0 0; padding: 0; flex-shrink: 0; accent-color: var(--accent); }
 .choice small { display: block; font-size: 12px; line-height: 1.7; color: #617583; margin-top: 3px; }

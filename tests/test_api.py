@@ -541,3 +541,35 @@ def test_body_limit_static_headers_and_unconnected_gateway(database):
     response=client.get('/api/vpn/status')
     assert response.status_code==503 and response.json()['error']['code']=='gateway_unavailable'
     assert client.get('/api/admin/gateway-status').status_code==503
+
+
+def test_proxy_is_an_independent_permission_not_a_role_or_lan(database):
+    admin = client_for(database)
+    headers = csrf(login(admin))
+    endpoint = '/api/admin/users'
+    payload = {'username': 'proxyuser', 'password': 'temporary-test-password',
+               'role': 'user', 'networks': ['proxy']}
+    assert admin.post(endpoint, headers=headers, json={
+        **payload, 'allowed_destinations': ['192.168.3.1']
+    }).status_code == 422
+    created = admin.post(endpoint, headers=headers, json=payload)
+    assert created.status_code == 201
+    assert created.json()['networks'] == ['proxy']
+    user = client_for(database)
+    user_headers = csrf(login(user, payload['username'], payload['password']))
+    assert [x['id'] for x in user.get('/api/networks').json()] == ['proxy']
+    endpoint += '/proxyuser'
+    assert user.patch(endpoint, headers=user_headers, json={'networks': ['home']}).status_code == 403
+    assert admin.patch(endpoint, headers=headers, json={'allowed_destinations': ['192.168.3.1']}).status_code == 422
+    assert admin.patch(endpoint, headers=headers, json={'networks': ['proxy', 'proxy']}).status_code == 422
+    for grants in (['work', 'proxy'], ['home', 'proxy'], ['home', 'work', 'proxy'], ['work']):
+        response = admin.patch(endpoint, headers=headers, json={'networks': grants})
+        assert response.status_code == 200
+        assert response.json()['networks'] == sorted(grants)
+        assert response.json()['role'] == 'user'
+    assert user.get('/api/auth/me').status_code == 401
+    assert admin.patch(endpoint, headers=headers, json={'allowed_destinations': ['192.168.3.1']}).status_code == 200
+    restricted = admin.patch(endpoint, headers=headers, json={'networks': ['proxy']})
+    assert restricted.status_code == 200
+    assert restricted.json()['allowed_destinations'] is None
+    assert Store(database).find_user('adminone')['networks'] == ['home', 'work']

@@ -54,7 +54,7 @@ def settings(enabled=True):
     return {"home_internet": {"enabled": enabled, "routing_table": 150, "rule_priority": 18000, "rule_protocol": 186, "dns": ["192.0.2.53"]}, "networks": {"home": {"interface": "home"}}}
 
 
-def account(active=True, networks=("home",)):
+def account(active=True, networks=("proxy",)):
     return {"active": active, "networks": list(networks), "pool": "198.51.100.64/28"}
 
 
@@ -75,7 +75,7 @@ class HomeEgressTests(unittest.TestCase):
         # 空账户映射不能授权删除无法区分归属的外来规则。
         HomeEgressRouter(settings(False), f).sync({"a": account(False)}, set()); self.assertEqual(f.rules, [])
 
-    def test_home_to_work_downgrade_cleans_egress(self):
+    def test_proxy_to_work_downgrade_cleans_egress(self):
         f = IpFake(); r = HomeEgressRouter(settings(), f)
         r.sync({"a": account()}, set())
         before = len(f.calls)

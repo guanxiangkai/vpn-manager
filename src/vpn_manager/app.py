@@ -420,6 +420,11 @@ def create_app(database_path: str | Path = "./vpn-manager.sqlite3", *, allowed_o
             next_networks = sorted(payload.networks) if payload.networks is not None else current["networks"]
             destinations_provided = "allowed_destinations" in payload.model_fields_set
             next_destinations = payload.allowed_destinations if destinations_provided else current["allowed_destinations"]
+            if next_networks == ["proxy"] and next_destinations:
+                if destinations_provided:
+                    raise ApiError(422, "invalid_request", "仅授权代理时不能指定内网访问地址。")
+                # Removing the final LAN grant also discards its previous destination list.
+                next_destinations = None
             destinations_changed = next_destinations != current["allowed_destinations"]
             role_changed = next_role != current["role"]
             vpn_changed = (

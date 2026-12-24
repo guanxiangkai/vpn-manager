@@ -23,7 +23,7 @@ class ProjectionError(Exception):
 
 def home_enabled(settings: dict[str, Any], account: dict[str, Any]) -> bool:
     return (settings.get("home_internet", {}).get("enabled") is True
-            and account.get("active") is True and "home" in account.get("networks", []))
+            and account.get("active") is True and "proxy" in account.get("networks", []))
 
 
 class HomeEgressRouter:
@@ -159,13 +159,15 @@ class HomeEgressRouter:
         self.command(["rule", action, "priority", str(priority), "from", source, "to", destination,
                       "lookup", str(table), "protocol", str(protocol)])
 
-    def sync(self, accounts, quarantined):
+    def sync(self, accounts, quarantined, *, before_change=None):
         if not self.configured:
             return
         if self.enabled:
             self._validate_table()
         current, desired = Counter(self._owned(accounts)), Counter(self._desired(accounts, quarantined))
         # 先撤权再授权；完整选择条件避免按优先级误删其他规则。
+        if before_change is not None and current != desired:
+            before_change({k[1] for k in (current - desired).keys() | (desired - current).keys()})
         for key, count in (current - desired).items():
             for _ in range(count):
                 self._change("del", key)

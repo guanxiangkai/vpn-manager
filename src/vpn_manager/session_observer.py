@@ -19,7 +19,7 @@ from typing import Any
 
 MAX_SAS = 4096
 MAX_SESSIONS = 512
-ACCOUNT = re.compile(r"account-([a-z][a-z0-9_-]{0,63})")
+ACCOUNT = re.compile(r"(?:home-)?account-([a-z][a-z0-9_-]{0,63})")
 SESSION_ID = re.compile(r"[0-9]{1,20}")
 
 

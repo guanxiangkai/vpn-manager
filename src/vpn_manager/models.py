@@ -7,7 +7,7 @@ from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field
 
 from .destination_policy import normalize_destinations
 
-Network = Literal["home", "work"]
+Network = Literal["home", "work", "proxy"]
 Role = Literal["admin", "user"]
 DestinationGrants = Annotated[list[str] | None, AfterValidator(normalize_destinations)]
 
@@ -25,7 +25,7 @@ class UserCreate(StrictModel):
     username: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_-]{0,63}$")
     password: SecretStr = Field(min_length=10, max_length=256)
     role: Role
-    networks: list[Network] = Field(min_length=1, max_length=2)
+    networks: list[Network] = Field(min_length=1, max_length=3)
     allowed_destinations: DestinationGrants = None
 
     @field_validator("networks")
@@ -35,11 +35,17 @@ class UserCreate(StrictModel):
             raise ValueError("网络权限不能重复")
         return value
 
+    @model_validator(mode="after")
+    def validate_proxy_scope(self) -> "UserCreate":
+        if self.networks == ["proxy"] and self.allowed_destinations:
+            raise ValueError("仅授权代理时不能指定内网访问地址。")
+        return self
+
 
 class UserUpdate(StrictModel):
     password: SecretStr | None = Field(default=None, min_length=10, max_length=256)
     role: Role | None = None
-    networks: list[Network] | None = Field(default=None, min_length=1, max_length=2)
+    networks: list[Network] | None = Field(default=None, min_length=1, max_length=3)
     active: bool | None = None
     allowed_destinations: DestinationGrants = None
 

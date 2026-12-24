@@ -26,7 +26,7 @@ from .store import Store
 MAX_MESSAGE_BYTES = 16 * 1024
 SOCKET_TIMEOUT_SECONDS = 10
 PROTOCOL_INFO = b"vpn-manager-gateway-v1"
-_NETWORKS = {"home", "work"}
+_NETWORKS = {"home", "work", "proxy"}
 _DESTINATIONS_OMITTED = object()
 _STATES = {"applied", "pending", "failed", "superseded", "not_provisioned"}
 
@@ -188,6 +188,8 @@ class GatewayClient:
         request = {"action": "apply_account", "operation_id": operation_id, "username": _validate_username(username), "generation": _validate_generation(generation), "active": active, "networks": networks, "credential_envelope": credential_envelope}
         if allowed_destinations is not _DESTINATIONS_OMITTED:
             request["allowed_destinations"] = normalize_destinations(allowed_destinations)
+            if networks == ["proxy"] and request["allowed_destinations"]:
+                raise ValueError("仅授权代理时不能指定内网访问地址。")
         reply = self._request(request)
         allowed = {"operation_id", "username", "generation", "state", "code"}
         if set(reply) - allowed or not {"operation_id", "username", "generation", "state"}.issubset(reply) or reply["operation_id"] != operation_id or reply["username"] != username or reply["generation"] != generation or reply["state"] not in _STATES - {"not_provisioned"}:

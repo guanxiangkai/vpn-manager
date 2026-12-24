@@ -22,8 +22,8 @@ function setPanel(element, kind, message) { element.className = `state-panel${ki
 function setBusy(button, busy, busyText) { if (!button.dataset.label) button.dataset.label = button.textContent; button.disabled = busy; button.textContent = busy ? busyText : button.dataset.label; }
 function roleText(role, protectedAccount = false) { return protectedAccount ? "超级管理员" : role === "admin" ? "管理员" : "普通用户"; }
 function networkInfo(network) { return state.networkNames.get(network); }
-function networkText(network) { return networkInfo(network)?.name || network; }
-function networkIcon(network) { return ["home", "work"].includes(network) ? network : "network"; }
+function networkText(network) { return networkInfo(network)?.name || (network === "proxy" ? "代理" : network); }
+function networkIcon(network) { return ["home", "work", "proxy"].includes(network) ? network : "network"; }
 function humanError(error) {
   return error.message;
 }
@@ -142,7 +142,7 @@ function renderProfile(user) {
   $("#profile-username").textContent = user.username;
   $("#profile-role").textContent = roleText(user.role, user.protected);
   const status = $("#profile-status"); status.replaceChildren(statusBadge(user.active ? "启用" : "已停用", user.active ? "active" : "inactive"));
-  $("#network-count").textContent = `${user.networks.length} 个网络`;
+  $("#network-count").textContent = `${user.networks.length} 项权限`;
   renderAuthorizedNetworks(user);
   loadNetworkMetadata(user);
   $("#user-avatar").textContent = user.username.slice(0, 1).toUpperCase();
@@ -560,7 +560,8 @@ async function openUserDialog(user = null, focusNetworks = false) {
       label.append(input, icon(networkIcon(network.id)), textElement("span", network.name)); return label;
     }));
     // 新建账户沿用原有的工作网络默认值；编辑时完整保留服务端返回的授权选择。
-    if (!user) $("#network-choices input[value='work']").checked = true;
+    const workChoice = $("#network-choices input[value='work']");
+    if (!user && workChoice) workChoice.checked = true;
     syncNetworkChoices(); elements.saveUser.disabled = false;
     if (focusNetworks) $("#network-choices input:not(:disabled)")?.focus();
   } catch (error) {
@@ -569,17 +570,21 @@ async function openUserDialog(user = null, focusNetworks = false) {
   }
 }
 function syncNetworkChoices() {
-  // 网络授权与账户角色独立：管理员网页权限由角色控制，VPN 网络范围由勾选项控制。
-  $("#network-choices").querySelectorAll("input").forEach((input) => { input.disabled = false; });
-  $("#network-choices-hint").textContent = "可同时授权家庭和工作网络；草稿不能授权。";
+  const grants = selectedNetworks();
+  const proxyOnly = grants.length === 1 && grants.includes("proxy");
+  $(".destination-grants-field").hidden = proxyOnly;
+  $("#network-choices-hint").textContent = proxyOnly
+    ? "仅代理 · 在家不启用代理，外出时代理全部公网流量。无家庭或工作内网权限。"
+    : "各项权限独立。代理仅在外出时接管公网流量，不授予内网访问权限。";
 }
 function selectedNetworks() { return [...$("#network-choices").querySelectorAll("input:checked")].map((input) => input.value); }
 async function submitUser(event) {
   event.preventDefault(); clearError(elements.userFormError); const isEdit = Boolean(elements.editingUsername.value); const networks = selectedNetworks();
-  if (!elements.userForm.reportValidity()) return; if (networks.length === 0) { showError(elements.userFormError, "至少选择一个授权网络。"); return; }
+  if (!elements.userForm.reportValidity()) return; if (networks.length === 0) { showError(elements.userFormError, "请至少选择一项权限。"); return; }
   const role = document.querySelector("input[name='managed-role']:checked").value; const password = elements.managedPassword.value;
   const destinationText = elements.allowedDestinations.value.trim();
-  const allowed_destinations = elements.denyDestinations.checked ? [] : (destinationText ? destinationText.split(/[\n,]+/).map((value) => value.trim()).filter(Boolean) : null);
+  const proxyOnly = networks.length === 1 && networks.includes("proxy");
+  const allowed_destinations = proxyOnly ? null : elements.denyDestinations.checked ? [] : (destinationText ? destinationText.split(/[\n,]+/).map((value) => value.trim()).filter(Boolean) : null);
   const payload = { role, networks, allowed_destinations };
   if (password) payload.password = password;
   if (!isEdit) { payload.username = elements.managedUsername.value.trim(); if (!password) { showError(elements.userFormError, "新建账户必须设置密码。"); return; } }
@@ -652,7 +657,7 @@ $("#open-create-network").addEventListener("click", () => openNetworkDialog());
 $("#close-network-dialog").addEventListener("click", () => $("#network-dialog").close());
 $("#cancel-network").addEventListener("click", () => $("#network-dialog").close());
 $("#network-form").addEventListener("submit", submitNetwork);
-document.querySelectorAll("input[name='managed-role']").forEach((input) => input.addEventListener("change", syncNetworkChoices));
+$("#network-choices").addEventListener("change", syncNetworkChoices);
 elements.denyDestinations.addEventListener("change", () => { elements.allowedDestinations.disabled = elements.denyDestinations.checked; if (elements.denyDestinations.checked) elements.allowedDestinations.value = ""; });
 $("#refresh-audit").addEventListener("click", () => { state.auditCursors = [null]; state.auditIndex = 0; loadAudit(); });
 $("#open-create-user").addEventListener("click", () => openUserDialog());

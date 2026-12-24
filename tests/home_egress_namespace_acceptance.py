@@ -21,6 +21,7 @@ class Acceptance(BaseAcceptance):
                         self.SYNTHETIC_HOME_ALIAS, self.SYNTHETIC_WORK):
             self.run(['ip', 'addr', 'add', address + '/32', 'dev', 'lo'], 'lan')
             self.run(['ip', 'route', 'add', address + '/32', 'via', '10.240.1.2'], 'gateway')
+        self.run(['ip', 'addr', 'add', '10.240.1.3/32', 'dev', 'site'], 'gateway')
         self.run(['ip', 'addr', 'add', self.SYNTHETIC_MANAGEMENT + '/32', 'dev', 'lo'], 'gateway')
         self.run(['ip', 'route', 'add', 'default', 'via', '10.240.1.2', 'dev', 'site', 'metric', '10', 'table', '150'], 'gateway')
         self.run(['ip', 'route', 'add', 'blackhole', 'default', 'metric', '32767', 'table', '150'], 'gateway')
@@ -31,7 +32,8 @@ class Acceptance(BaseAcceptance):
             self.check('strongswan_6_1_0', s.version()['version'] == b'6.1.0'); s.load_key({'type': 'rsa', 'data': key.read_bytes()})
         with self.session('client') as s: s.load_cert({'type': 'X509', 'flag': 'CA', 'data': ca.read_bytes()})
         settings = {'vici_socket': str(self.sockets['gateway']), 'local_address': '10.240.0.1', 'server_identity': 'gateway.test', 'server_certificate': str(cert), 'management_ip': self.SYNTHETIC_MANAGEMENT, 'management_port': 8443,
-                    'home_internet': {'enabled': True, 'routing_table': 150, 'rule_priority': 18000, 'rule_protocol': 186, 'dns': [self.SYNTHETIC_HOME]},
+                    'home_ingress': {'local_address': '10.240.1.1', 'remote_address': '10.240.1.2'},
+                    'home_internet': {'enabled': True, 'proxy_snat': '10.240.1.3', 'routing_table': 150, 'rule_priority': 18000, 'rule_protocol': 186, 'dns': [self.SYNTHETIC_INTERNET]},
                     'networks': {'home': {'selectors': ['192.0.2.0/24', '198.51.100.0/24'], 'forward_destinations': ['192.0.2.0/24'], 'interface': 'site', 'snat': '10.240.1.1', 'alias': '198.51.100.0/24', 'real': '192.0.2.0/24'},
                                  'work': {'selectors': ['203.0.113.0/24'], 'forward_destinations': ['203.0.113.0/24'], 'interface': 'site', 'snat': '10.240.1.1'}}}
         harness = self
@@ -45,7 +47,7 @@ class Acceptance(BaseAcceptance):
         firewall.egress.command = lambda args: harness.run(['ip', '-4', *args], 'gateway')
         self.public = (self.root / 'gateway-public.pem').read_bytes()
         self.agent = GatewayAgent(state, ViciDriver(settings), firewall)
-        self.project('admin', ['home', 'work'], password=True); self.project('member', ['work'], password=True)
+        self.project('admin', ['home', 'work', 'proxy'], password=True); self.project('member', ['work'], password=True)
         self.connect('admin'); self.ping(self.SYNTHETIC_INTERNET, True, 'admin_synthetic_internet')
         self.ping(self.SYNTHETIC_HOME, True, 'admin_home'); self.ping(self.SYNTHETIC_HOME_ALIAS, True, 'admin_home_alias'); self.ping(self.SYNTHETIC_WORK, True, 'admin_work')
         self.connect('member'); self.ping(self.SYNTHETIC_INTERNET, False, 'member_synthetic_internet_denied')
