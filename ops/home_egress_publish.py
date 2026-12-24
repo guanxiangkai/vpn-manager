@@ -273,7 +273,7 @@ def _require_hash(path: Path, supplied: str) -> str:
     return supplied
 
 
-def _render_candidate_config(config: Path, home_dns: str) -> bytes:
+def _render_candidate_config(config: Path, home_dns: str, proxy_snat: str) -> bytes:
     try:
         settings = json.loads(config.read_bytes())
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -281,11 +281,28 @@ def _render_candidate_config(config: Path, home_dns: str) -> bytes:
     if not isinstance(settings, dict):
         raise PublishError("publish_config_invalid")
     try:
-        dns = str(ipaddress.IPv4Address(home_dns))
+        resolver = ipaddress.IPv4Address(home_dns)
+        if not resolver.is_global or resolver.is_multicast:
+            raise ValueError()
+        dns = str(resolver)
     except (ValueError, TypeError) as error:
         raise PublishError("publish_home_dns_invalid") from error
-    settings["home_internet"] = {"enabled": True, "routing_table": 150, "rule_priority": 18000,
-                                 "rule_protocol": 186, "dns": [dns]}
+    try:
+        source = ipaddress.IPv4Address(proxy_snat)
+        ingress = settings["home_ingress"]
+        local, remote = (ipaddress.IPv4Address(ingress[k]) for k in ("local_address", "remote_address"))
+        occupied = {local, remote, ipaddress.IPv4Address(settings["local_address"])}
+        occupied.update(ipaddress.IPv4Address(site["snat"]) for site in settings["networks"].values())
+        if (local == remote or source in occupied or not any(source in ipaddress.IPv4Network(net)
+                for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))):
+            raise ValueError()
+        prior = settings.get("home_internet", {})
+        if not isinstance(prior, dict):
+            raise ValueError()
+    except (ValueError, TypeError, KeyError, AttributeError) as error:
+        raise PublishError("publish_proxy_source_invalid") from error
+    settings["home_internet"] = {"routing_table": 150, "rule_priority": 18000, "rule_protocol": 186,
+                                 **prior, "enabled": True, "dns": [dns], "proxy_snat": str(source)}
     return (json.dumps(settings, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
 
@@ -335,7 +352,7 @@ def _unit_baseline(agent_service: str, runner: Runner) -> dict[str, str]:
 def prepare(txn_dir: str | os.PathLike[str], *, candidate_module: str | os.PathLike[str], candidate_extra: str | os.PathLike[str],
             candidate_module_hash: str, candidate_extra_hash: str, baseline_module_hash: str, baseline_config_hash: str,
             module_path: Path, extra_module_path: Path, config_path: Path, state_directory: Path,
-            agent_service: str, control_socket_path: Path, rollback_python: Path, home_dns: str,
+            agent_service: str, control_socket_path: Path, rollback_python: Path, home_dns: str, proxy_snat: str,
             rollback_source: Path | None = None, runner: Runner = _default_runner, enforce_root: bool = True) -> str:
     """创建私有不可覆盖事务，并在切换前确认当前账户投影已实际 applied。"""
     if enforce_root and os.geteuid() != 0:
@@ -372,7 +389,7 @@ def prepare(txn_dir: str | os.PathLike[str], *, candidate_module: str | os.PathL
         _regular(lock_path, root_required=enforce_root)
         pools = _known_pools(accounts_path)
         unit_baseline = _unit_baseline(agent_service, runner)
-        candidate_config = _render_candidate_config(config_path, home_dns)
+        candidate_config = _render_candidate_config(config_path, home_dns, proxy_snat)
         _write_new_private(transaction / "baseline-gateway_agent.py", module_path.read_bytes(), root_required=enforce_root)
         _write_new_private(transaction / "baseline-gateway.json", config_path.read_bytes(), root_required=enforce_root)
         _write_new_private(transaction / "candidate-gateway_agent.py", candidate_module_path.read_bytes(), root_required=enforce_root)
@@ -582,6 +599,7 @@ def main() -> int:
     prepare_parser.add_argument("--config-path", required=True); prepare_parser.add_argument("--state-directory", required=True)
     prepare_parser.add_argument("--agent-service", required=True); prepare_parser.add_argument("--control-socket-path", required=True)
     prepare_parser.add_argument("--rollback-python", required=True); prepare_parser.add_argument("--home-dns", required=True)
+    prepare_parser.add_argument("--proxy-snat", required=True)
     for command in ("arm", "apply", "accept", "status"):
         item = sub.add_parser(command); item.add_argument("--txn-dir", required=True)
     args = parser.parse_args()
@@ -593,7 +611,7 @@ def main() -> int:
                              module_path=Path(args.module_path), extra_module_path=Path(args.extra_module_path),
                              config_path=Path(args.config_path), state_directory=Path(args.state_directory),
                              agent_service=args.agent_service, control_socket_path=Path(args.control_socket_path),
-                             rollback_python=Path(args.rollback_python), home_dns=args.home_dns)
+                             rollback_python=Path(args.rollback_python), home_dns=args.home_dns, proxy_snat=args.proxy_snat)
         elif args.command == "arm": result = arm(args.txn_dir)
         elif args.command == "apply": result = apply(args.txn_dir)
         elif args.command == "accept": result = accept(args.txn_dir)

@@ -116,7 +116,8 @@ class TestHomeEgressPublish(unittest.TestCase):
         self.candidate_module = self.root / "candidate_agent.py"
         self.candidate_extra = self.root / "candidate_egress.py"
         write_private(self.module, b"baseline_module = 1\n")
-        write_private(self.config, json.dumps({"credential": "do-not-log", "networks": {"home": {"interface": "tun0"}}}).encode())
+        write_private(self.config, json.dumps({"credential": "do-not-log", "networks": {"home": {"interface": "tun0", "snat": "10.1.2.1"}},
+            "local_address": "192.0.2.1", "home_ingress": {"local_address": "10.1.2.1", "remote_address": "10.1.2.2"}}).encode())
         write_private(self.candidate_module, b"candidate_module = 2\n")
         write_private(self.candidate_extra, b"candidate_extra = 3\n")
         write_private(self.state / "accounts.json", json.dumps({"accounts": {"id": {"pool": "198.51.100.20/30", "generation": 1, "state": "applied"}}}).encode())
@@ -126,7 +127,7 @@ class TestHomeEgressPublish(unittest.TestCase):
         self.rollback_python = self.root / "rollback-python"
         write_private(self.rollback_python, b"#!/bin/sh\nexit 0\n")
         self.rollback_python.chmod(0o700)
-        self.home_dns = "192.0.2.53"
+        self.home_dns = "1.1.1.1"
         self.runner = FakeRunner()
 
     def tearDown(self):
@@ -139,7 +140,7 @@ class TestHomeEgressPublish(unittest.TestCase):
                                    baseline_module_hash=digest(self.module), baseline_config_hash=digest(self.config),
                                    module_path=self.module, extra_module_path=extra_module_path or self.extra, config_path=self.config,
                                    state_directory=self.state, agent_service="test-agent.service", control_socket_path=self.root / "control",
-                                   rollback_python=rollback_python or self.rollback_python, home_dns=self.home_dns, rollback_source=self.rollback,
+                                   rollback_python=rollback_python or self.rollback_python, home_dns=self.home_dns, proxy_snat="10.1.2.3", rollback_source=self.rollback,
                                    runner=self.runner, enforce_root=False)
 
     def journal(self):
@@ -153,7 +154,7 @@ class TestHomeEgressPublish(unittest.TestCase):
                                 baseline_module_hash="0" * 64, baseline_config_hash=digest(self.config),
                                 module_path=self.module, extra_module_path=self.extra, config_path=self.config,
                                 state_directory=self.state, agent_service="test-agent.service", control_socket_path=self.root / "control",
-                                rollback_python=self.rollback_python, home_dns=self.home_dns, rollback_source=self.rollback,
+                                rollback_python=self.rollback_python, home_dns=self.home_dns, proxy_snat="10.1.2.3", rollback_source=self.rollback,
                                 runner=self.runner, enforce_root=False)
         self.assertEqual(self.module.read_bytes(), b"baseline_module = 1\n")
         self.assertFalse(self.extra.exists())
@@ -165,12 +166,19 @@ class TestHomeEgressPublish(unittest.TestCase):
         staged = json.loads((self.txn / "candidate-gateway.json").read_text())
         self.assertEqual(staged["credential"], "do-not-log")
         self.assertEqual(staged["home_internet"], {"enabled": True, "routing_table": 150, "rule_priority": 18000,
-                                                    "rule_protocol": 186, "dns": [self.home_dns]})
+                                                    "rule_protocol": 186, "dns": [self.home_dns], "proxy_snat": "10.1.2.3"})
         self.assertEqual(oct((self.txn / "journal.json").stat().st_mode & 0o777), "0o600")
 
     def test_prepare_rejects_invalid_explicit_home_dns(self):
         with self.assertRaisesRegex(publish.PublishError, "home_dns_invalid"):
-            publish._render_candidate_config(self.config, "not-an-ip-address")
+            publish._render_candidate_config(self.config, "not-an-ip-address", "10.1.2.3")
+
+    def test_reject_private_resolver_and_shared_proxy_source(self):
+        for address in ["10.1.2.1", "10.1.2.2", "127.0.0.1", "8.8.8.8"]:
+            with self.assertRaisesRegex(publish.PublishError, "proxy_source_invalid"):
+                publish._render_candidate_config(self.config, self.home_dns, address)
+        with self.assertRaisesRegex(publish.PublishError, "home_dns_invalid"):
+            publish._render_candidate_config(self.config, "192.168.1.1", "10.1.2.3")
 
     def test_rollback_python_rejects_systemd_unsafe_paths(self):
         for name in ("rollback python", "rollback\npython", "rollback%python", "rollback'python"):
