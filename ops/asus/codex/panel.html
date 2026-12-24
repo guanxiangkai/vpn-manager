@@ -1,0 +1,49 @@
+<style id="axStyle">
+#zproxies .zp-bar,#zproxies #providersPane,#zproxies #groupsPane,#zproxies #rulesPane,#zproxies #groupSearchHint{display:none!important}
+#axPanel{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:12px 0;font-size:14px;color:var(--ink)}
+#axPanel article{background:var(--paper);border:1px solid var(--line);padding:18px;border-radius:14px;min-width:0}
+#axPanel article:first-child{grid-column:1/-1}
+#axPanel header,#axPanel footer{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;background:none;padding:0;border:none;position:static}
+#axPanel strong{font-size:17px;letter-spacing:.03em}
+#axPanel small,#axPanel footer{font-size:12px;color:var(--muted)}
+#axPanel p{font-size:16px;line-height:1.5;margin:16px 0 8px;overflow-wrap:anywhere}
+#axPanel progress{width:100%;border:0;height:9px;display:block;margin:12px 0 14px;border-radius:6px;overflow:hidden;background:var(--line);appearance:none}
+#axPanel progress::-webkit-progress-bar{background:var(--line)}
+#axPanel progress::-webkit-progress-value{background:var(--bar);border-radius:6px}
+#axPanel button{background:none;color:inherit;font:inherit;padding:4px 10px;border:1px solid var(--line);border-radius:8px;cursor:pointer}
+@media(max-width:650px){#axPanel{grid-template-columns:minmax(0,1fr)}}
+</style>
+<section id="axPanel" aria-label="代理与流量"><article><header><strong>CODEX</strong><button id="axReload" type="button">刷新状态</button></header><p id="axNode">正在读取节点…</p><footer><span id="axDelay"></span><span id="axStamp">每 3 分钟检测</span></footer></article><article id="ax1">正在读取订阅 1…</article><article id="ax2">正在读取订阅 2…</article></section>
+<script>
+(()=>{
+const el=id=>document.getElementById(id), stamp=t=>new Date(t*1000).toLocaleString("zh-CN",{hour12:false}),size=b=>(b/1073741824).toFixed(2)
+let busy=false
+async function load(k){
+ const path=location.pathname.includes('/ui/mc3')?'/ui/mc3/':'/_temp/'
+ const r=await fetch(path+'ax-'+k+'.json',{cache:'no-store',signal:AbortSignal.timeout(6000)})
+ if(!r.ok)throw Error()
+ return r.json()
+}
+function quota(q,i){
+ const a=el('ax'+(1+i)),left=Math.max(0,q.total-q.used),pct=100*left/q.total
+ a.innerHTML='<header><strong>订阅 '+(i+1)+'</strong><small>每月 '+q.day+' 日重置</small></header><p>剩余 <b>'+size(left)+'</b> / '+size(q.total)+' GiB</p><progress aria-label="订阅 '+(i+1)+' 剩余流量" max="100"></progress><footer><span>已用 '+size(q.used)+' GiB</span><span></span></footer>'
+ const bar=a.querySelector('progress');bar.value=pct;bar.style.setProperty('--bar',pct<10?'#f08855':i?'#28b69d':'#548fff')
+ a.querySelector('footer span:last-child').textContent='更新于 '+stamp(q.time)
+}
+async function refresh(){
+ if(busy)return
+ busy=true
+ const [h,q]=await Promise.allSettled([load('health'),load('quota')])
+ if(h.value?.time){
+ const v=h.value,stale=Date.now()/1000-v.time>420
+ el('axNode').textContent=v.node==='REJECT'?'暂无通过检测的节点':v.node
+ el('axDelay').textContent=(stale?'状态过期 · ':'')+(v.ms?v.cc+' · Codex 首字节 '+v.ms+' ms':'等待复测')
+ el('axStamp').textContent=stamp(v.time)+' · 每 3 分钟检测'
+ }else el('axStamp').textContent='检测数据暂不可用'
+ if(Array.isArray(q.value)&&q.value.length===2)q.value.forEach(quota)
+ else for(const id of ['ax1','ax2'])el(id).textContent='订阅流量暂不可用，请稍后刷新'
+ busy=false
+}
+el('axReload').onclick=refresh;refresh();setInterval(()=>{if(!document.hidden)refresh()},60000)
+})()
+</script>
