@@ -281,3 +281,46 @@ def test_member_can_read_own_access_overview(context, live_env):
         expect(page.locator(f'.nav-item[data-page="{page_name}"]')).to_be_hidden()
     expect(page.get_by_role("button", name="退出登录", exact=True)).to_be_visible()
     _capture(page, "member-overview")
+
+
+def test_proxy_edit_preserves_cloud_and_service_rules(context, live_env):
+    page = context.new_page()
+    _login(page, live_env, ADMIN)
+    catalog = [
+        {"id": key, "name": name, "state": "existing", "version": 1}
+        for key, name in (("work", "工作"), ("cloud", "云服务器"), ("proxy", "代理"))
+    ]
+    accounts = [
+        {"username": "restricted", "role": "admin", "protected": True, "active": True,
+         "networks": ["work", "cloud"], "allowed_destinations": ["192.0.2.47/32"],
+         "allowed_services": [{"destination": "192.0.2.47/32", "protocol": "tcp", "ports": [9443]}]},
+        {"username": "regular", "role": "admin", "protected": False, "active": True,
+         "networks": ["work"], "allowed_destinations": [], "allowed_services": []},
+    ]
+    page.route("**/api/admin/users", lambda route: route.fulfill(json=accounts))
+    page.route("**/api/admin/networks", lambda route: route.fulfill(json=catalog))
+    page.route("**/api/admin/users/restricted", lambda route: route.fulfill(json=accounts[0]))
+    page.locator('.nav-item[data-page="users"]').click()
+    page.get_by_role("button", name="编辑账户 restricted").click()
+    cloud = page.locator('#network-choices input[value="cloud"]')
+    proxy = page.locator('#network-choices input[value="proxy"]')
+    expect(cloud).to_be_checked()
+    page.locator("#service-grants summary").click()
+    expect(page.locator("#service-grants")).to_contain_text("TCP 9443")
+    proxy.check()
+    with page.expect_request("**/api/admin/users/restricted") as saved:
+        page.locator("#save-user").click()
+    payload = saved.value.post_data_json
+    assert set(payload["networks"]) == {"work", "cloud", "proxy"}
+    assert "allowed_services" not in payload and "allowed_destinations" not in payload
+
+    page.get_by_role("button", name="编辑账户 regular").click()
+    expect(proxy).to_be_enabled()
+    expect(cloud).to_have_count(0)
+    expect(page.locator("#service-grants summary")).to_contain_text("全部拒绝")
+    page.locator("#cancel-user").click()
+
+    catalog.pop(1)
+    page.get_by_role("button", name="编辑账户 restricted").click()
+    expect(page.locator("#user-form-error")).to_contain_text("目录缺少")
+    expect(page.locator("#save-user")).to_be_disabled()

@@ -20,13 +20,13 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.exceptions import InvalidTag
 
-from .destination_policy import normalize_destinations
+from .destination_policy import SYSTEM_ADMIN_USERNAME, normalize_destinations, normalize_services
 from .store import Store
 
 MAX_MESSAGE_BYTES = 16 * 1024
 SOCKET_TIMEOUT_SECONDS = 10
 PROTOCOL_INFO = b"vpn-manager-gateway-v1"
-_NETWORKS = {"home", "work", "proxy"}
+_NETWORKS = {"home", "work", "cloud", "proxy"}
 _DESTINATIONS_OMITTED = object()
 _STATES = {"applied", "pending", "failed", "superseded", "not_provisioned"}
 
@@ -180,7 +180,7 @@ class GatewayClient:
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, GatewayUnavailable):
             raise GatewayUnavailable() from None
 
-    def apply_account(self, operation_id: str, username: str, generation: int, active: bool, networks: list[str], credential_envelope: dict[str, object] | None, *, allowed_destinations: object = _DESTINATIONS_OMITTED) -> dict[str, object]:
+    def apply_account(self, operation_id: str, username: str, generation: int, active: bool, networks: list[str], credential_envelope: dict[str, object] | None, *, allowed_destinations: object = _DESTINATIONS_OMITTED, allowed_services: object = _DESTINATIONS_OMITTED) -> dict[str, object]:
         if uuid.UUID(hex=operation_id).hex != operation_id or not isinstance(active, bool) or not isinstance(networks, list) or len(networks) != len(set(networks)) or not set(networks).issubset(_NETWORKS) or (active and not networks):
             raise ValueError("无效网关请求")
         if credential_envelope is not None:
@@ -188,8 +188,12 @@ class GatewayClient:
         request = {"action": "apply_account", "operation_id": operation_id, "username": _validate_username(username), "generation": _validate_generation(generation), "active": active, "networks": networks, "credential_envelope": credential_envelope}
         if allowed_destinations is not _DESTINATIONS_OMITTED:
             request["allowed_destinations"] = normalize_destinations(allowed_destinations)
-            if networks == ["proxy"] and request["allowed_destinations"]:
-                raise ValueError("仅授权代理时不能指定内网访问地址。")
+        if allowed_services is not _DESTINATIONS_OMITTED:
+            request["allowed_services"] = normalize_services(allowed_services)
+        if networks == ["proxy"] and (request.get("allowed_destinations") or request.get("allowed_services")):
+            raise ValueError("仅授权代理时不能指定内网访问地址或服务。")
+        if "cloud" in networks and username != SYSTEM_ADMIN_USERNAME:
+            raise ValueError("云服务器内网仅限系统超级管理员。")
         reply = self._request(request)
         allowed = {"operation_id", "username", "generation", "state", "code"}
         if set(reply) - allowed or not {"operation_id", "username", "generation", "state"}.issubset(reply) or reply["operation_id"] != operation_id or reply["username"] != username or reply["generation"] != generation or reply["state"] not in _STATES - {"not_provisioned"}:
@@ -218,7 +222,7 @@ def run_once(database_path: str, socket_path: str, *, retry_failed: bool = False
     unavailable = False
     for job in store.pending_gateway_jobs():
         try:
-            destination_fields = {"allowed_destinations": job["allowed_destinations"]} if "allowed_destinations" in job else {}
+            destination_fields = {key: job[key] for key in ("allowed_destinations", "allowed_services") if key in job}
             reply = client.apply_account(job["operation_id"], job["username"], job["generation"], job["active"], job["networks"], job["credential_envelope"], **destination_fields)
         except GatewayUnavailable:
             unavailable = True

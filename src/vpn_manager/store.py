@@ -9,10 +9,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterator
 
-from .destination_policy import normalize_destinations
+from .destination_policy import cloud_grant_allowed, normalize_destinations, normalize_services
 from .security import token_hash, utc_text
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 11
 MAX_ENROLLED_DEVICES = 10
 
 
@@ -63,14 +63,14 @@ class Store:
             tables = {r[0] for r in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             old = connection.execute("SELECT value FROM schema_metadata WHERE key='schema_version'").fetchone() if "schema_metadata" in tables else None
             version = old[0] if old else None
-            if version not in {None, "1", "2", "3", "4", "5", "6", "7", "8", "9"}:
+            if version not in {None, "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"}:
                 raise RuntimeError("不支持的数据库结构版本")
             if version is None and tables - {"sqlite_sequence"}:
                 raise RuntimeError("已有数据库缺少结构版本，拒绝猜测迁移")
             statements = [
                 "CREATE TABLE IF NOT EXISTS schema_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
                 "CREATE TABLE IF NOT EXISTS users (username TEXT PRIMARY KEY, password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','user')), active INTEGER NOT NULL CHECK(active IN (0,1)), created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
-                "CREATE TABLE IF NOT EXISTS user_networks (username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE, network TEXT NOT NULL CHECK(network IN ('home','work','proxy')), PRIMARY KEY(username,network))",
+                "CREATE TABLE IF NOT EXISTS user_networks (username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE, network TEXT NOT NULL CHECK(network IN ('home','work','cloud','proxy')), PRIMARY KEY(username,network))",
                 "CREATE TABLE IF NOT EXISTS device_records (account_id TEXT NOT NULL REFERENCES users(username), device_id TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('registered','removed')), created_at TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(account_id,device_id))",
                 "CREATE TABLE IF NOT EXISTS login_attempts (source_ip TEXT NOT NULL, username TEXT NOT NULL, window_started_at TEXT NOT NULL, failure_count INTEGER NOT NULL CHECK(failure_count>=0), PRIMARY KEY(source_ip,username))",
                 "CREATE TABLE IF NOT EXISTS audit_events (id INTEGER PRIMARY KEY AUTOINCREMENT, occurred_at TEXT NOT NULL, actor TEXT, source_ip TEXT, action TEXT NOT NULL, target TEXT, outcome TEXT NOT NULL CHECK(outcome IN ('success','failure','denied')))",
@@ -79,16 +79,6 @@ class Store:
                 "CREATE TABLE IF NOT EXISTS gateway_outbox (operation_id TEXT PRIMARY KEY, username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE, generation INTEGER NOT NULL CHECK(generation>=1), active INTEGER NOT NULL CHECK(active IN (0,1)), networks_json TEXT NOT NULL, credential_envelope TEXT, state TEXT NOT NULL CHECK(state IN ('queued','pending','applied','failed','superseded')), code TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(username,generation))",
                 "CREATE INDEX IF NOT EXISTS gateway_outbox_pending_idx ON gateway_outbox(state,created_at)",
             ]
-            if version != "9" and "user_networks" in tables:
-                # SQLite cannot widen a CHECK constraint in place. Reject unfamiliar
-                # schemas rather than silently dropping grants or custom indexes.
-                columns = [r[1] for r in connection.execute("PRAGMA table_info(user_networks)")]
-                custom = connection.execute("""SELECT 1 FROM sqlite_master WHERE tbl_name='user_networks'
-                    AND type IN ('index','trigger') AND sql IS NOT NULL""").fetchone()
-                unknown = connection.execute("SELECT 1 FROM user_networks WHERE network NOT IN ('home','work')").fetchone()
-                if columns != ["username", "network"] or custom or unknown:
-                    raise RuntimeError("发现未知的授权表结构或权限，已停止迁移")
-                connection.execute("ALTER TABLE user_networks RENAME TO user_networks_before_proxy")
             for sql in statements:
                 connection.execute(sql)
             if version in {"1", "2", "3"} and "sessions" in tables:
@@ -118,24 +108,56 @@ class Store:
                 id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE,
                 description TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('existing','draft')),
                 version INTEGER NOT NULL CHECK(version>=1), created_at TEXT NOT NULL, updated_at TEXT NOT NULL)""")
-            if version not in {"7", "8", "9"}:
+            if version not in {"7", "8", "9", "10", "11"}:
                 now = utc_text()
                 connection.executemany("INSERT INTO network_catalog(id,name,description,state,version,created_at,updated_at) VALUES (?,?,?,'existing',1,?,?) ON CONFLICT(id) DO NOTHING", [
                     ("home", "家庭", "家庭局域网资源", now, now),
                     ("work", "工作", "工作内网资源", now, now),
                 ])
                 self.audit(connection, actor=None, source_ip=None, action="network_catalog_upgrade", target="network_catalog_v7", outcome="success")
-            if version not in {"8", "9"}:
+            if version not in {"8", "9", "10", "11"}:
                 for table in ("users", "gateway_outbox"):
                     columns = {r[1] for r in connection.execute(f"PRAGMA table_info({table})")}
                     if "allowed_destinations_json" not in columns:
                         connection.execute(f"ALTER TABLE {table} ADD COLUMN allowed_destinations_json TEXT")
                 self.audit(connection, actor=None, source_ip=None, action="destination_grants_upgrade", target="destination_grants_v8", outcome="success")
-            if version != "9":
+            if version not in {"10", "11"}:
+                for table in ("users", "gateway_outbox"):
+                    columns = {r[1] for r in connection.execute(f"PRAGMA table_info({table})")}
+                    if "allowed_services_json" not in columns:
+                        connection.execute(f"ALTER TABLE {table} ADD COLUMN allowed_services_json TEXT")
+            if version not in {"10", "11"}:
+                now = utc_text()
+                connection.execute("""INSERT INTO network_catalog
+                    (id,name,description,state,version,created_at,updated_at)
+                    VALUES ('cloud','云服务器（内网）','上海 ECS 私网服务','existing',1,?,?)
+                    ON CONFLICT(id) DO NOTHING""", (now, now))
+                if connection.execute("SELECT state FROM network_catalog WHERE id='cloud'").fetchone()[0] != "existing":
+                    raise RuntimeError("现有云服务器目录与迁移目标不一致")
+                self.audit(connection, actor=None, source_ip=None, action="network_catalog_upgrade",
+                           target="network_catalog_v10", outcome="success")
+            if version != "11":
+                # SQLite cannot widen the network CHECK in place. Rebuild only the
+                # grant table, inside this same transaction. Keep existing sessions,
+                # queued jobs, generations, service constraints and catalog labels.
                 if "user_networks" in tables:
-                    connection.execute("""INSERT INTO user_networks(username,network)
-                        SELECT username,network FROM user_networks_before_proxy""")
-                    connection.execute("DROP TABLE user_networks_before_proxy")
+                    columns = [r[1] for r in connection.execute("PRAGMA table_info(user_networks)")]
+                    custom = connection.execute("""SELECT 1 FROM sqlite_master WHERE tbl_name='user_networks'
+                        AND type IN ('index','trigger') AND sql IS NOT NULL""").fetchone()
+                    if columns != ["username", "network"] or custom:
+                        raise RuntimeError("发现未知的授权表结构，已停止迁移")
+                    # Only the earlier development schema numbered 9 had proxy rows.
+                    has_proxy = connection.execute("SELECT 1 FROM user_networks WHERE network='proxy'").fetchone()
+                    if has_proxy and (version != "9" or not connection.execute(
+                            "SELECT 1 FROM network_catalog WHERE id='proxy' AND state='existing'").fetchone()):
+                        raise RuntimeError("发现未知的代理授权，已停止迁移")
+                    connection.execute("""CREATE TABLE user_networks_v11 (
+                        username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
+                        network TEXT NOT NULL CHECK(network IN ('home','work','cloud','proxy')),
+                        PRIMARY KEY(username,network))""")
+                    connection.execute("INSERT INTO user_networks_v11 SELECT username,network FROM user_networks")
+                    connection.execute("DROP TABLE user_networks")
+                    connection.execute("ALTER TABLE user_networks_v11 RENAME TO user_networks")
                 now = utc_text()
                 # A user-created draft may already be named 代理. Keep its identity and name.
                 proxy_name = "代理"
@@ -146,7 +168,9 @@ class Store:
                 connection.execute("""INSERT INTO network_catalog(id,name,description,state,version,created_at,updated_at)
                     VALUES ('proxy',?,'外出时代理公网流量，不授予家庭或工作内网访问权限。','existing',1,?,?)
                     ON CONFLICT(id) DO NOTHING""", (proxy_name, now, now))
-                self.audit(connection, actor=None, source_ip=None, action="proxy_grant_upgrade", target="proxy_grant_v9", outcome="success")
+                self.audit(connection, actor=None, source_ip=None, action="proxy_grant_upgrade", target="proxy_grant_v11", outcome="success")
+                if connection.execute("SELECT state FROM network_catalog WHERE id='proxy'").fetchone()[0] != "existing":
+                    raise RuntimeError("现有代理目录与迁移目标不一致")
             connection.execute("INSERT INTO schema_metadata(key,value) VALUES ('schema_version',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(SCHEMA_VERSION),))
 
     def list_networks(self, username: str | None = None) -> list[dict]:
@@ -164,14 +188,21 @@ class Store:
         networks = [r[0] for r in connection.execute("SELECT network FROM user_networks WHERE username=? ORDER BY network", (row["username"],))]
         user = dict(row)
         destinations = user.pop("allowed_destinations_json")
+        services = user.pop("allowed_services_json", None)
         return {**user, "active": bool(row["active"]), "networks": networks,
-                "allowed_destinations": json.loads(destinations) if destinations is not None else None}
+                "allowed_destinations": json.loads(destinations) if destinations is not None else None,
+                "allowed_services": json.loads(services) if services is not None else None}
 
     @staticmethod
     def set_destination_grants(connection, username: str, values: list[str] | None) -> None:
         destinations = normalize_destinations(values)
         document = json.dumps(destinations, separators=(",", ":")) if destinations is not None else None
         connection.execute("UPDATE users SET allowed_destinations_json=? WHERE username=?", (document, username))
+
+    @staticmethod
+    def set_service_grants(connection, username: str, values: list[dict] | None) -> None:
+        document = json.dumps(normalize_services(values), separators=(",", ":")) if values is not None else None
+        connection.execute("UPDATE users SET allowed_services_json=? WHERE username=?", (document, username))
 
     def find_user(self, username: str) -> dict | None:
         with self.connect() as connection:
@@ -249,16 +280,22 @@ class Store:
         row = connection.execute("SELECT generation FROM gateway_accounts WHERE username=?", (username,)).fetchone()
         return (row["generation"] + 1) if row else 1
 
-    def queue_gateway_change(self, connection, username: str, generation: int, active: bool, networks: list[str], credential_envelope: dict | None, *, allowed_destinations: list[str] | None = None, reset_destinations: bool = False) -> str:
+    def queue_gateway_change(self, connection, username: str, generation: int, active: bool, networks: list[str], credential_envelope: dict | None, *, allowed_destinations: list[str] | None = None, allowed_services: list[dict] | None = None, reset_destinations: bool = False) -> str:
         """将完整期望状态原子入队；后续版本会取代尚未执行的旧版本。"""
         if generation != self.next_gateway_generation(connection, username) or not isinstance(active, bool):
             raise ValueError("无效网关同步版本")
-        if not isinstance(networks, list) or len(networks) != len(set(networks)) or set(networks) - {"home", "work", "proxy"} or (active and not networks):
+        if not isinstance(networks, list) or len(networks) != len(set(networks)) or set(networks) - {"home", "work", "cloud", "proxy"} or (active and not networks):
             raise ValueError("无效网关网络权限")
+        if "cloud" in networks:
+            row = connection.execute("SELECT role FROM users WHERE username=?", (username,)).fetchone()
+            if row is None or not cloud_grant_allowed(username, row["role"], networks):
+                raise ValueError("云服务器内网仅限系统超级管理员。")
         destinations = normalize_destinations(allowed_destinations)
-        if networks == ["proxy"] and destinations:
-            raise ValueError("仅授权代理时不能指定内网访问地址。")
         destinations_json = json.dumps(destinations, separators=(",", ":")) if destinations is not None or reset_destinations else None
+        services = normalize_services(allowed_services)
+        if networks == ["proxy"] and (destinations or services):
+            raise ValueError("仅授权代理时不能指定内网访问地址或服务。")
+        services_json = json.dumps(services, separators=(",", ":")) if services is not None or reset_destinations else None
         envelope_json = None
         if credential_envelope is not None:
             envelope_json = json.dumps(credential_envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
@@ -270,7 +307,7 @@ class Store:
             connection.execute("UPDATE gateway_outbox SET state='superseded', credential_envelope=NULL, updated_at=? WHERE username=? AND state IN ('queued','pending','failed')", (now, username))
         else:
             connection.execute("UPDATE gateway_outbox SET state='superseded', credential_envelope=NULL, updated_at=? WHERE username=? AND state IN ('queued','pending','failed') AND credential_envelope IS NULL", (now, username))
-        connection.execute("INSERT INTO gateway_outbox(operation_id,username,generation,active,networks_json,credential_envelope,allowed_destinations_json,state,created_at,updated_at) VALUES (?,?,?,?,?,?,?, 'queued',?,?)", (operation_id, username, generation, int(active), json.dumps(sorted(networks), separators=(",", ":")), envelope_json, destinations_json, now, now))
+        connection.execute("INSERT INTO gateway_outbox(operation_id,username,generation,active,networks_json,credential_envelope,allowed_destinations_json,allowed_services_json,state,created_at,updated_at) VALUES (?,?,?,?,?,?,?, ?, 'queued',?,?)", (operation_id, username, generation, int(active), json.dumps(sorted(networks), separators=(",", ":")), envelope_json, destinations_json, services_json, now, now))
         blocking = connection.execute("SELECT code FROM gateway_outbox WHERE username=? AND credential_envelope IS NOT NULL AND state='failed' ORDER BY generation LIMIT 1", (username,)).fetchone()
         state, code = ("failed", blocking["code"]) if blocking else ("queued", None)
         connection.execute("INSERT INTO gateway_accounts(username,generation,applied_generation,state,code,updated_at) VALUES (?,?,NULL,?,?,?) ON CONFLICT(username) DO UPDATE SET generation=excluded.generation,state=excluded.state,code=excluded.code,updated_at=excluded.updated_at", (username, generation, state, code, now))
@@ -289,8 +326,11 @@ class Store:
             item["active"] = bool(item["active"])
             item["networks"] = json.loads(item.pop("networks_json"))
             destinations = item.pop("allowed_destinations_json")
+            services = item.pop("allowed_services_json", None)
             if destinations is not None:
                 item["allowed_destinations"] = json.loads(destinations)
+            if services is not None:
+                item["allowed_services"] = json.loads(services)
             item["credential_envelope"] = json.loads(item["credential_envelope"]) if item["credential_envelope"] else None
             jobs.append(item)
         return jobs

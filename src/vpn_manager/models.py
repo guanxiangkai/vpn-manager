@@ -5,11 +5,12 @@ from typing import Annotated, Literal
 
 from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, IPvAnyAddress, SecretStr, field_validator, model_validator
 
-from .destination_policy import normalize_destinations
+from .destination_policy import cloud_grant_allowed, normalize_destinations, normalize_services
 
-Network = Literal["home", "work", "proxy"]
+Network = Literal["home", "work", "cloud", "proxy"]
 Role = Literal["admin", "user"]
 DestinationGrants = Annotated[list[str] | None, AfterValidator(normalize_destinations)]
+ServiceGrants = Annotated[list[dict] | None, AfterValidator(normalize_services)]
 
 
 class StrictModel(BaseModel):
@@ -25,8 +26,17 @@ class UserCreate(StrictModel):
     username: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_-]{0,63}$")
     password: SecretStr = Field(min_length=10, max_length=256)
     role: Role
-    networks: list[Network] = Field(min_length=1, max_length=3)
+    networks: list[Network] = Field(min_length=1, max_length=4)
     allowed_destinations: DestinationGrants = None
+    allowed_services: ServiceGrants = None
+
+    @model_validator(mode="after")
+    def check_grant_scope(self):
+        if self.networks == ["proxy"] and (self.allowed_destinations or self.allowed_services):
+            raise ValueError("仅授权代理时不能指定内网访问地址或服务。")
+        if not cloud_grant_allowed(self.username, self.role, self.networks):
+            raise ValueError("云服务器内网仅限系统超级管理员。")
+        return self
 
     @field_validator("networks")
     @classmethod
@@ -35,19 +45,14 @@ class UserCreate(StrictModel):
             raise ValueError("网络权限不能重复")
         return value
 
-    @model_validator(mode="after")
-    def validate_proxy_scope(self) -> "UserCreate":
-        if self.networks == ["proxy"] and self.allowed_destinations:
-            raise ValueError("仅授权代理时不能指定内网访问地址。")
-        return self
-
 
 class UserUpdate(StrictModel):
     password: SecretStr | None = Field(default=None, min_length=10, max_length=256)
     role: Role | None = None
-    networks: list[Network] | None = Field(default=None, min_length=1, max_length=3)
+    networks: list[Network] | None = Field(default=None, min_length=1, max_length=4)
     active: bool | None = None
     allowed_destinations: DestinationGrants = None
+    allowed_services: ServiceGrants = None
 
     @field_validator("networks")
     @classmethod
@@ -62,6 +67,7 @@ class UserView(StrictModel):
     role: Role
     networks: list[Network]
     allowed_destinations: DestinationGrants = None
+    allowed_services: ServiceGrants = None
     active: bool
     protected: bool = False
     created_at: datetime

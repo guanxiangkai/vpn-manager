@@ -22,7 +22,10 @@ class RecordingDriver:
     def terminate(self, username: str) -> None:
         self.events.append(("terminate", username))
 
-    def load(self, username: str, account: dict) -> None:
+    def load(self, username: str, account: dict, *, restore=False) -> None:
+        if restore:
+            self.events.append(("readback", username))
+            return
         self.events.append(("load", username, tuple(account["networks"])))
         if self.fail_load:
             raise gateway_agent.ProjectionError("fixture_load_failure")
@@ -34,7 +37,7 @@ class RecordingFirewall:
     def __init__(self, events: list[tuple]) -> None:
         self.events = events
 
-    def install(self, _accounts: dict, quarantined: set[str]) -> None:
+    def install(self, _accounts: dict, quarantined: set[str], *, update_routes=True) -> None:
         self.events.append(("isolate", tuple(sorted(quarantined))))
 
 
@@ -182,6 +185,7 @@ def test_legacy_omission_preserves_custom_grant_and_null_resets(agent):
 
 def test_nft_forward_return_and_snat_are_narrowed_to_explicit_destination():
     firewall = gateway_agent.NftFirewall.__new__(gateway_agent.NftFirewall)
+    firewall.home_ingress = None
     extra_path = {"selectors": ["192.168.6.0/24"], "forward_destinations": ["192.168.6.0/24"],
                   "interface": "wg640", "snat": "10.77.29.1"}
     firewall.settings = {
@@ -207,6 +211,7 @@ def test_nft_forward_return_and_snat_are_narrowed_to_explicit_destination():
 
 def test_home_alias_and_real_ip_are_independent_under_custom_grants():
     firewall = gateway_agent.NftFirewall.__new__(gateway_agent.NftFirewall)
+    firewall.home_ingress = None
     firewall.settings = {
         "management_ip": "10.77.60.1", "management_port": 443, "home_internet": {"enabled": True},
         "networks": {"home": {"selectors": ["10.77.50.0/24", "192.168.50.0/24"],
@@ -227,8 +232,8 @@ def test_home_alias_and_real_ip_are_independent_under_custom_grants():
 def test_existing_applied_tunnel_not_interrupted_on_restore(agent):
     gateway, driver, events = agent
     gateway.apply(request())
-    driver.matches = lambda username, account: True
     events.clear()
     gateway.restore()
+    assert ("readback", "adminone") in events
     assert not any(ev[0] in {"unload", "terminate", "load"} for ev in events)
     assert gateway.status("adminone")["state"] == "applied"

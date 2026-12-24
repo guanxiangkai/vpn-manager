@@ -268,6 +268,8 @@ legend { padding: 0; margin-bottom: 9px; }
 .network-choices .choice { align-items: center; min-height: 48px; }
 .network-choices input { margin-top: 0; }
 .network-choices .icon { width: 17px; height: 17px; color: #6f929b; }
+#service-grants { overflow-wrap: anywhere; }
+#service-grants summary { cursor: pointer; }
 fieldset .field-hint { margin-top: 8px; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 10px; padding: 17px 27px; background: #fafcfd; border-top: 1px solid var(--line); }
 

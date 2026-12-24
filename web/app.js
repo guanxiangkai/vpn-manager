@@ -22,7 +22,7 @@ function setPanel(element, kind, message) { element.className = `state-panel${ki
 function setBusy(button, busy, busyText) { if (!button.dataset.label) button.dataset.label = button.textContent; button.disabled = busy; button.textContent = busy ? busyText : button.dataset.label; }
 function roleText(role, protectedAccount = false) { return protectedAccount ? "超级管理员" : role === "admin" ? "管理员" : "普通用户"; }
 function networkInfo(network) { return state.networkNames.get(network); }
-function networkText(network) { return networkInfo(network)?.name || (network === "proxy" ? "代理" : network); }
+function networkText(network) { return networkInfo(network)?.name || ({ proxy: "代理", cloud: "云服务器（内网）" }[network] || network); }
 function networkIcon(network) { return ["home", "work", "proxy"].includes(network) ? network : "network"; }
 function humanError(error) {
   return error.message;
@@ -513,6 +513,7 @@ function renderUsers() {
     const tags = textElement("div", "", "permission-tags");
     tags.append(...user.networks.map(networkTag));
     if (Array.isArray(user.allowed_destinations)) tags.append(textElement("span", user.allowed_destinations.length ? `精确 ${user.allowed_destinations.length} 项` : "精确范围：拒绝", "permission-tag destination-tag"));
+    if (Array.isArray(user.allowed_services)) tags.append(textElement("span", user.allowed_services.length ? `端口规则 ${user.allowed_services.length} 条` : "端口规则 · 全部拒绝", "network-tag"));
     networks.append(tags);
     const status = document.createElement("td");
     status.append(statusBadge(user.active ? "启用" : "已停用", user.active ? "active" : "inactive"));
@@ -535,6 +536,20 @@ function renderUsers() {
   });
 }
 
+function showServiceGrants(services) {
+  const panel = $("#service-grants");
+  panel.replaceChildren();
+  panel.open = false;
+  panel.hidden = !Array.isArray(services);
+  if (panel.hidden) return;
+  const summary = services.length ? `保留现有端口规则（${services.length} 条）` : "保留现有端口规则（全部拒绝）";
+  panel.append(textElement("summary", summary));
+  for (const rule of services) {
+    const ports = rule.protocol === "any" ? "全部协议" : `${rule.protocol.toUpperCase()} ${rule.ports.join(", ")}`;
+    panel.append(textElement("p", `${rule.destination} · ${ports}`, "field-hint"));
+  }
+}
+
 async function openUserDialog(user = null, focusNetworks = false) {
   const serial = ++state.userDialogSerial;
   elements.userForm.reset(); clearError(elements.userFormError);
@@ -548,13 +563,19 @@ async function openUserDialog(user = null, focusNetworks = false) {
   if (user) document.querySelector(`input[name="managed-role"][value="${user.role}"]`).checked = true;
   document.querySelectorAll("input[name='managed-role']").forEach((input) => { input.disabled = Boolean(user?.protected); });
   $("#protected-account-note").hidden = !user?.protected;
+  showServiceGrants(user?.allowed_services);
   $("#network-choices").replaceChildren(textElement("p", "正在读取可授权网络…", "muted")); elements.saveUser.disabled = true;
   elements.userDialog.showModal();
   (user ? elements.managedPassword : elements.managedUsername).focus();
   try {
     const networks = await readNetworkCatalog();
     if (!elements.userDialog.open || serial !== state.userDialogSerial) return;
-    $("#network-choices").replaceChildren(...networks.filter((network) => network.state === "existing").map((network) => {
+    const choices = networks.filter((network) => network.state === "existing" &&
+      (network.id !== "cloud" || (user?.protected && user.role === "admin")));
+    if (user?.networks.some((id) => !choices.some((choice) => choice.id === id))) {
+      throw new Error("目录缺少该账户的现有权限，已暂停保存以免误撤授权。");
+    }
+    $("#network-choices").replaceChildren(...choices.map((network) => {
       const label = textElement("label", "", "choice"); const input = document.createElement("input"); input.type = "checkbox"; input.value = network.id;
       input.checked = user?.networks.includes(network.id) || false;
       label.append(input, icon(networkIcon(network.id)), textElement("span", network.name)); return label;
@@ -585,7 +606,12 @@ async function submitUser(event) {
   const destinationText = elements.allowedDestinations.value.trim();
   const proxyOnly = networks.length === 1 && networks.includes("proxy");
   const allowed_destinations = proxyOnly ? null : elements.denyDestinations.checked ? [] : (destinationText ? destinationText.split(/[\n,]+/).map((value) => value.trim()).filter(Boolean) : null);
-  const payload = { role, networks, allowed_destinations };
+  const payload = { role, networks };
+  // PATCH 省略未编辑的字段，保留已有地址和端口规则，包括显式拒绝的空列表。
+  const previous = state.users.find((item) => item.username === elements.editingUsername.value);
+  if (!isEdit || (!proxyOnly && JSON.stringify(previous?.allowed_destinations) !== JSON.stringify(allowed_destinations))) {
+    payload.allowed_destinations = allowed_destinations;
+  }
   if (password) payload.password = password;
   if (!isEdit) { payload.username = elements.managedUsername.value.trim(); if (!password) { showError(elements.userFormError, "新建账户必须设置密码。"); return; } }
   setBusy(elements.saveUser, true, isEdit ? "正在保存…" : "正在创建…");

@@ -35,7 +35,7 @@ class FirewallOrderTest(unittest.TestCase):
                    if isinstance(event, tuple) and event[0] == ["-f", "-"]]
         self.assertEqual(len(batches), 2)
         self.assertTrue(batches[0].endswith("RULES:alice"))
-        self.assertEqual(events[-2:], ["egress", (['-f', '-'], batches[-1])])
+        self.assertEqual(events[-3:], ["egress", (['--check', '-f'], batches[-1]), (['-f', '-'], batches[-1])])
         self.assertTrue(batches[-1].endswith("RULES:"))
 
     def test_egress_failure_has_no_release(self):

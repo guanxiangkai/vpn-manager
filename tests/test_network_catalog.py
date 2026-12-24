@@ -47,7 +47,7 @@ def test_new_environment_is_draft_and_cannot_be_granted(setup):
     assert response.status_code == 201
     draft = response.json()
     assert draft["state"] == "draft" and draft["id"].startswith("net-")
-    assert len(client.get("/api/admin/networks").json()) == 4
+    assert len(client.get("/api/admin/networks").json()) == 5
     assert len(client.get("/api/networks").json()) == 2
     assert client.patch("/api/admin/users/adminone", headers=headers, json={"networks": [draft["id"]]}).status_code == 422
     assert client.post("/api/admin/networks", headers=headers, json={"name": "分支机构"}).status_code == 409
@@ -90,7 +90,7 @@ def test_v6_additive_migration_preserves_accounts_sessions_and_permissions(setup
         assert connection.execute("SELECT value FROM schema_metadata WHERE key='schema_version'").fetchone()[0] == str(SCHEMA_VERSION)
         assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     assert client.get("/api/auth/me").status_code == 200
-    assert len(store.list_networks()) == 3
+    assert len(store.list_networks()) == 4
 
 
 def test_v8_proxy_migration_is_atomic_and_preserves_sessions_and_existing_roles(setup):

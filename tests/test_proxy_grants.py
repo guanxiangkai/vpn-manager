@@ -31,9 +31,9 @@ def test_access_matrix(grants):
     assert ('snat to 10.77.49.1' in rules)==('home' in grants)
     assert ('snat to 10.77.29.1' in rules)==('work' in grants)
     assert not any('10.77.128.32/28' in line and 'tun-home' in line for line in rules.splitlines())
-    assert ('0.0.0.0/0' in g.selectors(c,a))==('proxy' in grants)
-    assert '0.0.0.0/0' not in g.selectors(c,b)
-    assert ' accept' not in f.rules({'client':a},{'client'})
+    assert b['reqid'] == a['reqid'] + 1024
+    assert '0.0.0.0/0' not in g.split_selectors(c,b,home_ingress=True)
+    assert not any(' accept' in line and 'reqid' in line for line in f.rules({'client':a},{'client'}).splitlines())
     if grants==('proxy',):
         assert 'tcp dport 443 accept' not in rules
         assert '192.168.0.0/16' in rules and '10.0.0.0/8' in rules
@@ -60,3 +60,28 @@ def test_private_resolver_and_colliding_peer_blocked():
     c['home_internet']['proxy_snat']=c['home_ingress']['remote_address']
     with pytest.raises(g.ProjectionError):
         g.validate_ingress(c)
+
+
+def test_production_ssh_only_on_home_ike_and_never_by_proxy_permission():
+    c = config()
+    c['cloud_input'] = {'destination': '172.20.11.2', 'tcp_ports': [22]}
+    a = account(['cloud', 'proxy'])
+    f = g.NftFirewall(c)
+    assert g.cloud_input_grant(c, a) is None
+    rules = f.rules({g.SYSTEM_ADMIN_USERNAME: a}, set())
+    ssh = [l for l in rules.splitlines() if 'tcp dport 22 counter accept' in l]
+    assert len(ssh) == 1
+    assert 'reqid 61027' in ssh[0] and 'ipsec in ip saddr 10.77.49.2' in ssh[0]
+    assert 'ipsec in ip daddr 10.77.49.1' in ssh[0]
+    for restricted in (account(['proxy']), dict(a, allowed_services=[])):
+        assert 'tcp dport 22 counter accept' not in f.rules({g.SYSTEM_ADMIN_USERNAME: restricted}, set())
+
+
+def test_proxy_grant_does_not_expand_work_services():
+    c = config()
+    a = dict(account(['work','proxy']), allowed_services=[
+        dict(destination='192.168.3.4/32', protocol='tcp', ports=[9443])])
+    rules = g.NftFirewall(c).rules({'member': a}, set())
+    work = [l for l in rules.splitlines() if 'oifname "wg640"' in l and 'accept' in l]
+    assert len(work) == 2
+    assert all('tcp dport { 9443 }' in l and '192.168.3.4/32' in l for l in work)

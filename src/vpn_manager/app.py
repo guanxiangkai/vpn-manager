@@ -14,6 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.staticfiles import StaticFiles
 
+from .destination_policy import SYSTEM_ADMIN_USERNAME, cloud_grant_allowed
 from .gateway_sync import GatewayClient, GatewayUnavailable, seal_credential
 from .models import AuditPage, DeviceCreate, DeviceView, ErrorResponse, GatewayStatus, LoginRequest, LoginResponse, MeResponse, MessageResponse, NetworkCreate, NetworkUpdate, NetworkView, UserCreate, UserUpdate, UserView, VpnConnection, VpnConnectionsView
 from .security import COOKIE_NAME, SESSION_TTL, hash_password, needs_rehash, new_secret, token_hash, utc_now, utc_text, verify_password
@@ -24,8 +25,6 @@ ALLOWED_ORIGIN = "https://slimjoy.cn"
 LOGIN_WINDOW = timedelta(minutes=15)
 LOGIN_ATTEMPT_LIMIT = 5
 MAX_REQUEST_BODY_BYTES = 16 * 1024
-# 本部署的系统管理员是固定主体；不能通过新建其他管理员绕过保护。
-SYSTEM_ADMIN_USERNAME = "guanxiangkai"
 
 
 class ApiError(Exception):
@@ -42,7 +41,7 @@ def source_ip(request: Request) -> str:
 
 
 def public_user(user: dict[str, Any]) -> dict[str, Any]:
-    return {**{k: user[k] for k in ("username", "role", "networks", "allowed_destinations", "active", "created_at", "updated_at")},
+    return {**{k: user[k] for k in ("username", "role", "networks", "allowed_destinations", "allowed_services", "active", "created_at", "updated_at")},
             "protected": user["username"] == SYSTEM_ADMIN_USERNAME}
 
 
@@ -138,7 +137,7 @@ def create_app(database_path: str | Path = "./vpn-manager.sqlite3", *, allowed_o
     async def database_unavailable(_,__):
         return JSONResponse({"error":{"code":"service_unavailable","message":"服务暂不可用，请稍后重试。"}},status_code=503)
 
-    def queue_gateway_change(connection: Any, username: str, active: bool, networks: list[str], password: str | None, *, allowed_destinations: list[str] | None = None) -> None:
+    def queue_gateway_change(connection: Any, username: str, active: bool, networks: list[str], password: str | None, *, allowed_destinations: list[str] | None = None, allowed_services: list[dict] | None = None) -> None:
         """仅已投影账户或显式重设密码可入队，避免为历史账户伪造 VPN 状态。"""
         if gateway_public_key is None:
             return
@@ -148,7 +147,7 @@ def create_app(database_path: str | Path = "./vpn-manager.sqlite3", *, allowed_o
         generation = store.next_gateway_generation(connection, username)
         envelope = seal_credential(gateway_public_key, username, generation, password) if password is not None else None
         store.queue_gateway_change(connection, username, generation, active, networks, envelope,
-                                   allowed_destinations=allowed_destinations, reset_destinations=True)
+                                   allowed_destinations=allowed_destinations, allowed_services=allowed_services, reset_destinations=True)
         store.audit(connection, actor=None, source_ip=None, action="gateway_sync_queued", target=username, outcome="success")
 
     def live_gateway_status(username: str) -> dict[str, Any]:
@@ -391,8 +390,10 @@ def create_app(database_path: str | Path = "./vpn-manager.sqlite3", *, allowed_o
             connection.executemany("INSERT INTO user_networks(username, network) VALUES (?, ?)", [(payload.username, network) for network in payload.networks])
             if payload.allowed_destinations is not None:
                 store.set_destination_grants(connection, payload.username, payload.allowed_destinations)
+            if payload.allowed_services is not None:
+                store.set_service_grants(connection, payload.username, payload.allowed_services)
             queue_gateway_change(connection, payload.username, True, payload.networks, password,
-                                 allowed_destinations=payload.allowed_destinations)
+                                 allowed_destinations=payload.allowed_destinations, allowed_services=payload.allowed_services)
             created = store.user_from_row(connection, connection.execute("SELECT * FROM users WHERE username = ?", (payload.username,)).fetchone())
             store.audit(connection, actor=actor["username"], source_ip=source_ip(request), action="user_create", target=payload.username, outcome="success")
         return public_user(created)
@@ -418,19 +419,28 @@ def create_app(database_path: str | Path = "./vpn-manager.sqlite3", *, allowed_o
             next_active = payload.active if payload.active is not None else current["active"]
             protect_last_admin(connection, current, next_role, next_active)
             next_networks = sorted(payload.networks) if payload.networks is not None else current["networks"]
+            if not cloud_grant_allowed(username, next_role, next_networks):
+                raise ApiError(403, "cloud_grant_forbidden", "云服务器内网仅限系统超级管理员。")
             destinations_provided = "allowed_destinations" in payload.model_fields_set
             next_destinations = payload.allowed_destinations if destinations_provided else current["allowed_destinations"]
-            if next_networks == ["proxy"] and next_destinations:
-                if destinations_provided:
-                    raise ApiError(422, "invalid_request", "仅授权代理时不能指定内网访问地址。")
-                # Removing the final LAN grant also discards its previous destination list.
-                next_destinations = None
+            services_provided = "allowed_services" in payload.model_fields_set
+            next_services = payload.allowed_services if services_provided else current["allowed_services"]
+            if next_networks == ["proxy"]:
+                if (destinations_provided and next_destinations) or (services_provided and next_services):
+                    raise ApiError(422, "invalid_request", "仅授权代理时不能指定内网访问地址或服务。")
+                # Remove stale LAN targets when the final LAN grant is revoked.
+                if next_destinations:
+                    next_destinations = None
+                if next_services:
+                    next_services = None
             destinations_changed = next_destinations != current["allowed_destinations"]
+            services_changed = next_services != current["allowed_services"]
             role_changed = next_role != current["role"]
             vpn_changed = (
                 next_active != current["active"]
                 or next_networks != current["networks"]
                 or destinations_changed
+                or services_changed
                 or payload.password is not None
             )
             changed = role_changed or vpn_changed
@@ -442,10 +452,12 @@ def create_app(database_path: str | Path = "./vpn-manager.sqlite3", *, allowed_o
                     connection.executemany("INSERT INTO user_networks(username, network) VALUES (?, ?)", [(username, network) for network in next_networks])
                 if destinations_changed:
                     store.set_destination_grants(connection, username, next_destinations)
+                if services_changed:
+                    store.set_service_grants(connection, username, next_services)
                 store.revoke_sessions(connection, username)
                 if vpn_changed:
                     queue_gateway_change(connection, username, next_active, next_networks, password,
-                                         allowed_destinations=next_destinations)
+                                         allowed_destinations=next_destinations, allowed_services=next_services)
             store.audit(connection, actor=actor["username"], source_ip=source_ip(request), action="user_update", target=username, outcome="success")
             updated = store.user_from_row(connection, connection.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone())
         return public_user(updated)
@@ -462,7 +474,7 @@ def create_app(database_path: str | Path = "./vpn-manager.sqlite3", *, allowed_o
                 connection.execute("UPDATE users SET active = 0, updated_at = ? WHERE username = ?", (utc_text(), username))
                 store.revoke_sessions(connection, username)
                 queue_gateway_change(connection, username, False, [], None,
-                                     allowed_destinations=current["allowed_destinations"])
+                                     allowed_destinations=current["allowed_destinations"], allowed_services=current["allowed_services"])
             store.audit(connection, actor=actor["username"], source_ip=source_ip(request), action="user_deactivate", target=username, outcome="success")
             updated = store.user_from_row(connection, connection.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone())
         return public_user(updated)
