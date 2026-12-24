@@ -29,7 +29,7 @@ api providers/proxies '' | "$J" -r '[.providers.AP1.proxies[],.providers.AP2.pro
 cmp -s runtime names || exit 2
 cur=$(cat selected 2>/dev/null || echo REJECT)
 now=$(grep -Fnx "$cur" names | cut -d: -f1)
-{ [ -z "$now" ] || echo "$((36999+now))"; head -n 3 leaders 2>/dev/null || :; awk '{print NR+36999}' names | shuf; } | awk '!seen[$1]++ && NR<20' | head -6 > picks
+{ [ -z "$now" ] || echo "$((36999+now))"; head -n 3 leaders 2>/dev/null | awk -v end="$(wc -l < names)" '$1<37000+end' || :; awk '{print NR+36999}' names | shuf; } | awk '!seen[$1]++ && NR<20' | head -6 > picks
 awk 'NR==FNR {a[$1]=1;next} /^- / {i++} i==0 || a[36999+i]' picks probe.yaml > small.yaml
 printf 'listeners: ' >>small.yaml
 "$J" -Rn --rawfile names names '[inputs|tonumber|. as $n|{name:("p"+tostring),type:"http",listen:"127.0.0.1",port:$n,proxy:($names|split("\n"))[$n-37000]}]' <picks | "$J" -c . >>small.yaml
@@ -60,6 +60,14 @@ fi
 read -r n cc t < best
 name=REJECT
 if [ "$n" -gt 0 ]; then name=$(sed -n "$((n-36999))p" names); fi
+if [ "$n" -gt 0 ]; then
+ "$B/approved.sh"
+ if [ "${1:-}" != trial ]; then
+  api providers/proxies/Checked '-X PUT'
+  api proxies/CODEX '' | "$J" -r '.all[]|select(.!="REJECT")' | sort > live
+  cmp -s eligible live || exit 5
+ fi
+fi
 if [ "${1:-}" != trial ]; then
  api proxies/CODEX '' > state
  if [ "$("$J" -r .now state)" != "$name" ]; then
