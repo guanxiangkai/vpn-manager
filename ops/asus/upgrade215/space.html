@@ -1,0 +1,23 @@
+<style id="axSpaceStyle">
+body .hotHero,body #hotHelpModal .hotHero,.node-card.current,.more-hero-top,#toast{background:#edf4ff!important;color:#183b60!important}
+body .hotHero :is(p,b,h2,small),.node-card.current *{color:#244770!important}
+#axSpace{display:flex;flex-wrap:wrap;gap:8px 24px;padding:12px 16px;margin:12px 0;background:#fff;border:1px solid #dae4f2;border-radius:12px;color:#304e6b;font:13px/1.6 system-ui}
+#axSpace b{font-weight:650;color:#0b6757}
+</style>
+<script>
+(()=>{
+ const root=document.getElementById('axPanel')
+ if(!root)return
+ const space=document.createElement('div');space.id='axSpace';root.after(space)
+ async function loadSpace(){
+ try{
+ const base=location.pathname.includes('/ui/mc3')?'/ui/mc3/':'/_temp/'
+ const r=await fetch(base+'ax-storage.json',{cache:'no-store',signal:AbortSignal.timeout(6000)})
+ const v=await r.json()
+ if(!r.ok||!(v.usb>v.internal)||Date.now()/1000-v.time>420)throw Error()
+ space.innerHTML='<b>软件中心 · U 盘</b><span>可用 '+(v.free/1048576).toFixed(1)+' / '+(v.usb/1048576).toFixed(1)+' GiB</span><span>内置 JFFS　可用 '+(v.avail/1024).toFixed(1)+' / '+(v.internal/1024).toFixed(1)+' MiB</span>'
+ }catch{space.textContent='暂时无法确认软件中心存储状态'}
+ }
+ loadSpace();setInterval(()=>{if(!document.hidden)loadSpace()},60000)
+})()
+</script>

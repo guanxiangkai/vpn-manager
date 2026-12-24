@@ -7,7 +7,7 @@ exec 9>/tmp/axapps.lock
 flock 9 || exit 1
 K=/jffs/.koolshare
 M=/tmp/mnt/AXAPPS
-bound() { grep -qs " $K/$1 ext4 rw" /proc/mounts; }
+bound() { grep -qs "^/dev/sda1 $K ext4 rw" /proc/mounts; }
 direct() { sh ./direct >/dev/null 2>&1 || :; }
 guard() {
     iptables -S INPUT | grep -q ' -j AX_GUARD$' || iptables-restore -n < guard
@@ -23,19 +23,20 @@ case "$1" in
         [ "$2" = "$M" ] || exit 0
         grep -qs "^/dev/sda1 $M ext4 rw" /proc/mounts || exit 1
         blkid /dev/sda1 | grep -Fq "$(cat uuid)" || exit 1
-        bound mc3 && bound extra && exit 0
+        bound && exit 0
         mount -o remount,rw,noatime,nodev,nosuid,errors=remount-ro /dev/sda1 "$M" || exit 1
-        for part in mc3 extra; do
-            bound "$part" && continue
-            src="$M/.softcenter/$part"
-            [ -d "$src" ] && [ ! -L "$src" ] && [ ! -L "$M/.softcenter" ] || exit 1
-            mount -o bind "$src" "$K/$part" || exit 1
-        done
+        src="$M/.softcenter/center"
+        [ -d "$src" ] && [ ! -L "$src" ] && [ ! -L "$M/.softcenter" ] || exit 1
+        mkdir -p /tmp/ax-perp
+        grep -q ' /tmp/ax-perp ' /proc/mounts || mount -o bind "$K/perp" /tmp/ax-perp || exit 1
+        mount -o bind "$src" "$K" || exit 1
+        mount -o bind /tmp/ax-perp "$K/perp" || { umount "$K"; exit 1; }
         exit 0 ;;
     unmount)
         [ "$2" = "$M" ] || exit 0
         direct
-        for part in extra mc3; do bound "$part" && umount -l "$K/$part"; done
+        if bound; then umount "$K/perp" && umount -l "$K"; fi
+        umount /tmp/ax-perp 2>/dev/null || :
         exit 0 ;;
     direct) direct; exit 0 ;;
     guard) guard; exit $? ;;
@@ -43,7 +44,7 @@ case "$1" in
     *) exit 2 ;;
 esac
 guard || { direct; exit 1; }
-if ! ready; then
+if ! bound || ! ready; then
     iptables -t nat -S PREROUTING | grep -q ' -j AX_MAC$' && direct
     iptables -t mangle -S PREROUTING | grep -q ' -j AX_UDP$' && direct
     exit 0
