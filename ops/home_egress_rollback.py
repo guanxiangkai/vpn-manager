@@ -166,6 +166,8 @@ def _validate_journal(value: dict[str, Any]) -> None:
         raise RollbackError("rollback_journal_status")
     for key in ("module_path", "config_path", "extra_module_path", "accounts_path", "state_lock_path", "control_socket_path"):
         _absolute_path(value.get(key))
+    if value.get("baseline_extra_hash") is not None and not _is_sha256(value["baseline_extra_hash"]):
+        raise RollbackError("rollback_journal_invalid")
     for key in ("baseline_module_hash", "config_hash", "candidate_module_hash", "candidate_config_hash", "extra_hash"):
         if not _is_sha256(value.get(key)):
             raise RollbackError("rollback_journal_invalid")
@@ -613,7 +615,12 @@ def rollback(txn_dir: str | os.PathLike[str], *, runner: Runner = _default_runne
                       journal["candidate_module_hash"], journal["baseline_module_hash"], root_required=enforce_root)
         _restore_file(_absolute_path(journal["config_path"]), transaction / "baseline-gateway.json",
                       journal["candidate_config_hash"], journal["config_hash"], root_required=enforce_root)
-        _remove_extra(_absolute_path(journal["extra_module_path"]), journal["extra_hash"], root_required=enforce_root)
+        extra = _absolute_path(journal["extra_module_path"])
+        if journal.get("baseline_extra_hash") is not None:
+            _restore_file(extra, transaction / "baseline-home_egress.py", journal["extra_hash"],
+                          journal["baseline_extra_hash"], root_required=enforce_root)
+        else:
+            _remove_extra(extra, journal["extra_hash"], root_required=enforce_root)
 
         # gateway_agent.main 会以 LOCK_NB 取得相同锁；持锁启动会使旧服务立即退出。
         _release_agent_lock(agent_lock)

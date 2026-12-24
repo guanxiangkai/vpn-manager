@@ -133,9 +133,9 @@ class TestHomeEgressPublish(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
-    def prepare(self, *, rollback_python=None, extra_module_path=None):
+    def prepare(self, *, rollback_python=None, extra_module_path=None, baseline_extra_hash=None):
         with patch.object(publish, "_load_rollback", return_value=FakeRollback()):
-            return publish.prepare(self.txn, candidate_module=self.candidate_module, candidate_extra=self.candidate_extra,
+            return publish.prepare(self.txn, baseline_extra_hash=baseline_extra_hash, candidate_module=self.candidate_module, candidate_extra=self.candidate_extra,
                                    candidate_module_hash=digest(self.candidate_module), candidate_extra_hash=digest(self.candidate_extra),
                                    baseline_module_hash=digest(self.module), baseline_config_hash=digest(self.config),
                                    module_path=self.module, extra_module_path=extra_module_path or self.extra, config_path=self.config,
@@ -158,6 +158,17 @@ class TestHomeEgressPublish(unittest.TestCase):
                                 runner=self.runner, enforce_root=False)
         self.assertEqual(self.module.read_bytes(), b"baseline_module = 1\n")
         self.assertFalse(self.extra.exists())
+
+    def test_existing_egress_backup_is_bound_to_verified_hash(self):
+        write_private(self.extra, b"previous egress module")
+        self.assertEqual(self.prepare(baseline_extra_hash=digest(self.extra)), "prepared")
+        self.assertEqual((self.txn / "baseline-home_egress.py").read_bytes(), self.extra.read_bytes())
+        self.assertEqual(json.loads((self.txn / "journal.json").read_text())["baseline_extra_hash"], digest(self.extra))
+
+    def test_existing_egress_rejects_unexpected_version(self):
+        write_private(self.extra, b"changed egress module")
+        with self.assertRaisesRegex(publish.PublishError, "baseline_extra_changed"):
+            self.prepare(baseline_extra_hash="0"*64)
 
     def test_prepare_stages_secret_without_storing_it_in_journal(self):
         self.assertEqual(self.prepare(), "prepared")

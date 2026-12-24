@@ -163,7 +163,7 @@ def _remove_block() -> None:
         _run(["/usr/sbin/nft", "delete", "table", ROLLBACK_FAMILY, ROLLBACK_TABLE])
 
 
-def _journal(directory: Path) -> tuple[Path, Path, Path, Path]:
+def _journal(directory: Path, existing: bool) -> tuple[Path, Path, Path, Path]:
     module = directory / "gateway_agent.py"
     config = directory / "gateway.json"
     extra = directory / "home_egress.py"
@@ -197,13 +197,17 @@ def _journal(directory: Path) -> tuple[Path, Path, Path, Path]:
         "routing": {"table": TABLE, "priority": PRIORITY, "protocol": PROTOCOL},
         "known_pools": [POOL],
     }
+    if existing:
+        backup = directory / "baseline-home_egress.py"
+        _private(backup, b"baseline extra")
+        journal["baseline_extra_hash"] = _digest(backup)
     _private(directory / "journal.json", json.dumps(journal).encode())
     return module, config, extra, directory / "journal.json"
 
 
-def _assert_restored(module: Path, config: Path, extra: Path, journal: Path) -> None:
+def _assert_restored(module: Path, config: Path, extra: Path, journal: Path, existing: bool) -> None:
     if (module.read_bytes() != b"baseline module\n" or config.read_bytes() != b"baseline config\n"
-            or extra.exists() or json.loads(journal.read_text()).get("status") != "rolled_back"):
+            or (extra.read_bytes() != b"baseline extra" if existing else extra.exists()) or json.loads(journal.read_text()).get("status") != "rolled_back"):
         raise RuntimeError("acceptance_restore_failed")
     if any(_has_rule(POOL, PRIORITY, destination, 254) for destination in NON_PUBLIC_V4):
         raise RuntimeError("acceptance_owned_rule_remains")
@@ -215,11 +219,11 @@ def _assert_restored(module: Path, config: Path, extra: Path, journal: Path) -> 
         raise RuntimeError("acceptance_block_remains")
 
 
-def _run_case(fail_stop: bool) -> None:
+def _run_case(fail_stop: bool, existing: bool) -> None:
     with tempfile.TemporaryDirectory(prefix="home-egress-rollback-") as temporary:
         directory = Path(temporary)
         directory.chmod(0o700)
-        module, config, extra, journal = _journal(directory)
+        module, config, extra, journal = _journal(directory, existing)
         service = ServiceFake(fail_stop=fail_stop)
         try:
             _add_rules()
@@ -237,7 +241,7 @@ def _run_case(fail_stop: bool) -> None:
             result = rollback(directory, runner=service, enforce_root=True, status_probe=lambda _path, _expected: True)
             if result != "rolled_back":
                 raise RuntimeError("acceptance_rollback_result")
-            _assert_restored(module, config, extra, journal)
+            _assert_restored(module, config, extra, journal, existing)
         finally:
             _remove_block()
             _delete_rules()
@@ -256,8 +260,9 @@ def _require_isolated_linux_root() -> None:
 
 def main() -> int:
     _require_isolated_linux_root()
-    _run_case(fail_stop=False)
-    _run_case(fail_stop=True)
+    for existing in (False, True):
+        _run_case(fail_stop=False, existing=existing)
+        _run_case(fail_stop=True, existing=existing)
     print("home_egress_rollback_acceptance_ok")
     return 0
 

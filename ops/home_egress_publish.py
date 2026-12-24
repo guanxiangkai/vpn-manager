@@ -166,7 +166,7 @@ def _atomic_copy(source: Path, target: Path, expected_before: str | None, *, roo
         raise PublishError("publish_compare_failed")
     descriptor, temporary = tempfile.mkstemp(prefix=".home-egress-", dir=target.parent)
     try:
-        os.fchmod(descriptor, 0o600)
+        os.fchmod(descriptor, stat.S_IMODE(target.stat().st_mode) if expected_before is not None else 0o600)
         with source.open("rb") as origin, os.fdopen(descriptor, "wb", closefd=True) as destination:
             descriptor = -1
             shutil.copyfileobj(origin, destination)
@@ -353,7 +353,7 @@ def prepare(txn_dir: str | os.PathLike[str], *, candidate_module: str | os.PathL
             candidate_module_hash: str, candidate_extra_hash: str, baseline_module_hash: str, baseline_config_hash: str,
             module_path: Path, extra_module_path: Path, config_path: Path, state_directory: Path,
             agent_service: str, control_socket_path: Path, rollback_python: Path, home_dns: str, proxy_snat: str,
-            rollback_source: Path | None = None, runner: Runner = _default_runner, enforce_root: bool = True) -> str:
+            baseline_extra_hash: str | None = None, rollback_source: Path | None = None, runner: Runner = _default_runner, enforce_root: bool = True) -> str:
     """创建私有不可覆盖事务，并在切换前确认当前账户投影已实际 applied。"""
     if enforce_root and os.geteuid() != 0:
         raise PublishError("publish_requires_root")
@@ -378,7 +378,14 @@ def prepare(txn_dir: str | os.PathLike[str], *, candidate_module: str | os.PathL
             raise PublishError("publish_baseline_module_changed")
         if SHA256_RE.fullmatch(baseline_config_hash) is None or _sha256(config_path) != baseline_config_hash:
             raise PublishError("publish_baseline_config_changed")
-        if extra_module_path.exists():
+        if baseline_extra_hash is not None:
+            _regular(extra_module_path, root_required=enforce_root)
+            if not SHA256_RE.fullmatch(baseline_extra_hash) or _sha256(extra_module_path) != baseline_extra_hash:
+                raise PublishError("publish_baseline_extra_changed")
+            backup = transaction / "baseline-home_egress.py"
+            _write_new_private(backup, extra_module_path.read_bytes(), root_required=enforce_root)
+            _require_hash(backup, baseline_extra_hash)
+        elif os.path.lexists(extra_module_path):
             raise PublishError("publish_extra_already_exists")
         _require_hash(candidate_module_path, candidate_module_hash)
         _require_hash(candidate_extra_path, candidate_extra_hash)
@@ -399,7 +406,7 @@ def prepare(txn_dir: str | os.PathLike[str], *, candidate_module: str | os.PathL
         _regular(source, root_required=False)
         _write_new_private(transaction / "home_egress_rollback.py", source.read_bytes(), root_required=enforce_root)
         journal = {"status": "prepared", "module_path": str(module_path), "config_path": str(config_path),
-                   "extra_module_path": str(extra_module_path), "baseline_module_hash": baseline_module_hash,
+                   "extra_module_path": str(extra_module_path), "baseline_extra_hash": baseline_extra_hash, "baseline_module_hash": baseline_module_hash,
                    "config_hash": baseline_config_hash, "candidate_module_hash": candidate_module_hash,
                    "candidate_config_hash": hashlib.sha256(candidate_config).hexdigest(), "extra_hash": candidate_extra_hash,
                    "accounts_path": str(accounts_path), "agent_service": agent_service, "state_lock_path": str(lock_path),
@@ -500,7 +507,16 @@ def apply(txn_dir: str | os.PathLike[str], *, runner: Runner = _default_runner, 
         rollback_python = _rollback_python(_journal_absolute(journal, "rollback_python"), root_required=enforce_root)
         if journal["status"] != "armed" or not _timer_proof(transaction, rollback_python, runner):
             raise PublishError("publish_timer_not_active")
-        if _sha256(Path(journal["module_path"])) != journal["baseline_module_hash"] or _sha256(Path(journal["config_path"])) != journal["config_hash"] or Path(journal["extra_module_path"]).exists():
+        if _sha256(Path(journal["module_path"])) != journal["baseline_module_hash"] or _sha256(Path(journal["config_path"])) != journal["config_hash"]:
+            raise PublishError("publish_compare_failed")
+        baseline_extra = journal.get("baseline_extra_hash")
+        extra = Path(journal["extra_module_path"])
+        if baseline_extra is not None:
+            _regular(extra, root_required=enforce_root)
+            _require_hash(transaction / "baseline-home_egress.py", baseline_extra)
+            if _sha256(extra) != baseline_extra:
+                raise PublishError("publish_compare_failed")
+        elif os.path.lexists(extra):
             raise PublishError("publish_compare_failed")
         # prepare 与 apply 间状态可能变化；此处拒绝可避免的断流，不建立阻断也不停止服务。
         if not rollback._wait_ready(journal, runner, root_required=enforce_root, status_probe=None):
@@ -520,7 +536,7 @@ def apply(txn_dir: str | os.PathLike[str], *, runner: Runner = _default_runner, 
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             _atomic_copy(transaction / "candidate-gateway_agent.py", Path(journal["module_path"]), journal["baseline_module_hash"], root_required=enforce_root)
-            _atomic_copy(transaction / "candidate-home_egress.py", Path(journal["extra_module_path"]), None, root_required=enforce_root)
+            _atomic_copy(transaction / "candidate-home_egress.py", Path(journal["extra_module_path"]), baseline_extra, root_required=enforce_root)
             _atomic_copy(transaction / "candidate-gateway.json", Path(journal["config_path"]), journal["config_hash"], root_required=enforce_root)
         finally:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -599,6 +615,7 @@ def main() -> int:
     prepare_parser.add_argument("--config-path", required=True); prepare_parser.add_argument("--state-directory", required=True)
     prepare_parser.add_argument("--agent-service", required=True); prepare_parser.add_argument("--control-socket-path", required=True)
     prepare_parser.add_argument("--rollback-python", required=True); prepare_parser.add_argument("--home-dns", required=True)
+    prepare_parser.add_argument("--baseline-extra-hash")
     prepare_parser.add_argument("--proxy-snat", required=True)
     for command in ("arm", "apply", "accept", "status"):
         item = sub.add_parser(command); item.add_argument("--txn-dir", required=True)
@@ -611,7 +628,7 @@ def main() -> int:
                              module_path=Path(args.module_path), extra_module_path=Path(args.extra_module_path),
                              config_path=Path(args.config_path), state_directory=Path(args.state_directory),
                              agent_service=args.agent_service, control_socket_path=Path(args.control_socket_path),
-                             rollback_python=Path(args.rollback_python), home_dns=args.home_dns, proxy_snat=args.proxy_snat)
+                             rollback_python=Path(args.rollback_python), home_dns=args.home_dns, proxy_snat=args.proxy_snat, baseline_extra_hash=args.baseline_extra_hash)
         elif args.command == "arm": result = arm(args.txn_dir)
         elif args.command == "apply": result = apply(args.txn_dir)
         elif args.command == "accept": result = accept(args.txn_dir)

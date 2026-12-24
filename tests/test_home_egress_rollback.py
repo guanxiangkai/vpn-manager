@@ -154,6 +154,15 @@ class TestHomeEgressRollback(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
+    def test_existing_egress_module_restored_verbatim(self):
+        backup = self.txn / "baseline-home_egress.py"
+        write_private(backup, b"previous egress module")
+        self.journal["baseline_extra_hash"] = digest(backup)
+        write_private(self.txn / "journal.json", json.dumps(self.journal).encode())
+        self.assertEqual(rollback(self.txn, runner=FakeRunner(), enforce_root=False,
+                                  status_probe=lambda *_: True), "rolled_back")
+        self.assertEqual(self.extra.read_bytes(), backup.read_bytes())
+
     def test_accepted_is_a_noop(self):
         self.journal["status"] = "accepted"
         write_private(self.txn / "journal.json", json.dumps(self.journal).encode())
