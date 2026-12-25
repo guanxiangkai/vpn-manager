@@ -49,13 +49,22 @@ jobs=""
 for n in $(cat picks); do "$B/one.sh" "$n" & jobs="$jobs $!"; done
 for j in $jobs; do wait "$j" || :; done
 cat result.37* 2>/dev/null | sort -k3n > ranked
+use_quality=0
+if [ "${1:-}" != trial ] && [ -x "$B/score.sh" ] && "$B/score.sh"; then
+ use_quality=1
+fi
 if [ ! -s ranked ]; then
  echo "0 -- 0" > best
  if [ ! -e missed ]; then touch missed; exit 1; fi
 else
  rm -f missed
+ if [ "$use_quality" = 1 ]; then
+  cut -d' ' -f1 quality > leaders
+  sort -n scores | awk -v n="$now" 'NR==1{row=$2" "$3" "$4;score=$1} n && $2==36999+n && $1<=score+350 {row=$2" "$3" "$4} END{print row}' > best
+ else
  cut -d' ' -f1 ranked > leaders
  awk -v n="$now" 'NR==1{row=$0;score=$3} n && $1==36999+n && $3<=score+0.35 {row=$0} END{print row}' ranked > best
+ fi
 fi
 read -r n cc t < best
 name=REJECT
