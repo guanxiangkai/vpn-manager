@@ -13,7 +13,7 @@ probe(){
 ts=$(date +%s)
 a=$(probe 223.5.5.5)
 b=$(probe 119.29.29.29)
-http=$(curl -q -s --max-time 6 -o /dev/null -w '%{http_code} %{time_namelookup} %{time_starttransfer}' https://www.qq.com/ || :)
+http=$(curl -q -s --max-time 6 -o /dev/null -w '%{http_code} %{time_namelookup} %{time_starttransfer}' https://www.baidu.com/ || :)
 mem=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)
 swap=$(awk '/^SwapTotal:/{v=$2}/^SwapFree:/{print v-$2}' /proc/meminfo)
 load=$(cut -d' ' -f1 /proc/loadavg)
