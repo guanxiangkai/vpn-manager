@@ -29,7 +29,20 @@ api providers/proxies '' | "$J" -r '[.providers.AP1.proxies[],.providers.AP2.pro
 cmp -s runtime names || exit 2
 cur=$(cat selected 2>/dev/null || echo REJECT)
 now=$(grep -Fnx "$cur" names | cut -d: -f1)
-{ [ -z "$now" ] || echo "$((36999+now))"; head -n 3 leaders 2>/dev/null | awk -v end="$(wc -l < names)" '$1<37000+end' || :; awk '{print NR+36999}' names | shuf; } | awk '!seen[$1]++ && NR<20' | head -6 > picks
+# CODEX policy: only reviewed labels from these providers. Unknowns stay idle.
+# https://help.openai.com/en/articles/7947663
+awk -v allow=" DE FR IN JP KR MY PH SG TR TW GB US VN " '
+ (($1=="A" && $NF=="[AP1]") || ($1=="B" && $NF=="[AP2]")) && $3=="-" {
+  iso=($2=="UK" ? "GB" : $2)
+  if (iso ~ /^[A-Z][A-Z]$/ && index(allow," " iso " ")) print NR+36999,iso
+ }' names >region-map
+{ [ -z "$now" ] || echo "$((36999+now))"; head -n 3 leaders 2>/dev/null || :; cut -d' ' -f1 region-map | shuf; } |
+ awk 'FILENAME=="region-map"{ok[$1]=1;next} ($1 in ok) && !seen[$1]++ && count++<6 {print $1}' region-map - >picks
+if [ ! -s picks ]; then
+ rm -f probe.yaml small.yaml
+ logger -t AXQuality "No reviewed CODEX candidates; skipped all probes"
+ exit 4
+fi
 awk 'NR==FNR {a[$1]=1;next} /^- / {i++} i==0 || a[36999+i]' picks probe.yaml > small.yaml
 printf 'listeners: ' >>small.yaml
 "$J" -Rn --rawfile names names '[inputs|tonumber|. as $n|{name:("p"+tostring),type:"http",listen:"127.0.0.1",port:$n,proxy:($names|split("\n"))[$n-37000]}]' <picks | "$J" -c . >>small.yaml

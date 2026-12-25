@@ -4,7 +4,7 @@ p=$(cd "$(dirname "$0")" && pwd)
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 cd "$t"
-for f in "$p"/*.sh "$p"/../codex/cycle.sh; do busybox sh -n "$f"; done
+for f in "$p"/*.sh "$p"/../codex/one.sh "$p"/../codex/cycle.sh; do busybox sh -n "$f"; done
 for app in awk sort cut; do ln -s "$(which busybox)" "$app"; done
 export PATH="$t:$PATH"
 printf '#!/bin/sh\necho "$*" >>logger.out\n' >logger; chmod +x logger
@@ -50,7 +50,7 @@ busybox sh sample
 awk 'NF!=18 || $2!=1 || $3!=15 || $6!=200 {exit 1}' net
 echo 'PASS simulated loss, RTT, HTTP and live dev host counters'
 mkdir -p box/scripts box/live
-cp "$p"/score.* "$p"/monitor.sh "$p"/../codex/cycle.sh box/scripts/
+cp "$p"/score.* "$p"/monitor.sh "$p"/../codex/one.sh "$p"/../codex/cycle.sh box/scripts/
 cp flush box/scripts/flush.sh
 sed "s|/tmp/axquality/scripts|$t/box/scripts|;s|/jffs/axapps/codex|$t/box/live|;s|/tmp/ax-codex|$t|" "$p/install.sh" >install
 printf '#!/bin/sh\ncase "$1" in l) cat "$mock";; a) [ "$2" != "${fail:-}" ] || exit 1; echo "$2" >>"$mock";; d) sed -i "/$2/d" "$mock";; esac\n' >cru
@@ -59,10 +59,32 @@ export mock="$t/jobs"
 touch jobs
 (cd "$p" && git show 4e9f6a8:ops/asus/codex/cycle.sh) >original
 cp original box/live/cycle.sh
+echo before >box/live/one.sh
 if fail=AXFlush busybox sh install; then exit 1; fi
 cmp original box/live/cycle.sh
+grep -qx before box/live/one.sh
 [ ! -s jobs ]
 busybox sh install
+cmp box/live/one.sh box/scripts/one.sh
 cmp box/live/cycle.sh box/scripts/cycle.sh
 [ "$(wc -l <jobs)" = 2 ]
 echo 'PASS injected scheduler failure, rollback and install'
+sed -n '/^# CODEX policy/,/region-map - >picks/p' "$p/../codex/cycle.sh" >pick
+printf 'A HK - x [AP1]\nB ChatGPT & AI [AP2]\nA UK - test [AP1]\nB US - test [AP2]\nA JP - bad [AP2]\n' >names
+printf '37001\n37004\n37003\n' >leaders
+now=1 busybox sh pick
+printf '37003\n37002\n' | cmp - picks
+sed "s|/tmp/ax-codex|$t|" "$p/../codex/one.sh" >worker
+printf '#!/bin/sh\necho call >>calls\ncase "$*" in *trace*) echo "loc=$loc";; *) echo "401 application/json 0.1";; esac\n' >curl
+chmod +x curl
+if loc=HK busybox sh worker 37000; then exit 1; fi
+[ ! -e calls ]
+if loc=US busybox sh worker 37002; then exit 1; fi
+[ "$(wc -l <calls)" = 1 ]
+loc=GB busybox sh worker 37002
+grep -qx '37002 GB 0.1' result.37002
+head -2 names >short
+mv short names
+now=1 busybox sh pick
+[ ! -s picks ]
+echo 'PASS excluded current, stale leaders, unknown, mismatched exit, UK/GB and empty set'
