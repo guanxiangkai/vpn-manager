@@ -21,3 +21,6 @@ cpu=$(awk 'NR==1{print $2,$3,$4,$5,$6,$7,$8}' /proc/stat)
 echo "$ts $a $b $http $mem $swap $load $cpu" >>net
 tail -n 240 net >net.new
 mv net.new net
+if [ ! -e sampled ] || [ "$((ts-$(cat sampled)))" -ge 21600 ]; then
+ logger -t AXQuality "sample loss-count/avg-ms: $a, $b; HTTPS status/DNS/TTFB: $http; available-kB=$mem swap-used-kB=$swap" && echo "$ts" >sampled
+fi

@@ -30,6 +30,7 @@ save(){
  fi
  if [ -s "$D/$src.pending" ]; then
   cat "$D/$src.pending" >>"$3.$day"
+  logger -t AXQuality "USB $3 rows=$(wc -l <"$D/$src.pending") archived" || :
   rm -f "$D/$src.pending"
  fi
  ls "$3".???????? 2>/dev/null | sort -r | sed '1,30d' | while read -r old; do

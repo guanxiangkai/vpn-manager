@@ -7,6 +7,7 @@ cd "$t"
 for f in "$p"/*.sh "$p"/../codex/cycle.sh; do busybox sh -n "$f"; done
 for app in awk sort cut; do ln -s "$(which busybox)" "$app"; done
 export PATH="$t:$PATH"
+printf '#!/bin/sh\necho "$*" >>logger.out\n' >logger; chmod +x logger
 printf 'Node X\nNode Y\nNode Z\n' > names
 printf '37000\n37001\n37002\n' > picks
 printf '37000 JP 0.220\n37001 SG 0.300\n' > ranked

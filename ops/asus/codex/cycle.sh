@@ -85,6 +85,9 @@ if [ "${1:-}" != trial ]; then
  fi
  api proxies/CODEX '' | "$J" -e --arg n "$name" '.now==$n' >/dev/null
  echo "$name" >selected
+ if [ "$use_quality" = 1 ] && [ ! -f quality-verified ]; then
+  logger -t AXQuality "CODEX selected and verified, passing=$(wc -l <quality), history=$(wc -l <history), ttfb=$t" && touch quality-verified || :
+ fi
  "$J" -nc --arg cc "$cc" --arg node "$name" --argjson t "$t" --argjson time "$(date +%s)" '{cc:$cc,node:$node,ms:($t*1000|round),time:$time}' >/tmp/upload/ax-health.new
  mv /tmp/upload/ax-health.new /tmp/upload/ax-health.json
 fi
