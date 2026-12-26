@@ -1,12 +1,25 @@
 #!/bin/sh
 set -eu
 umask 077
+# Lower only this job and its children. Leave the production core and VPN alone.
+if [ "${AX_PROBE_NICED:-0}" != 1 ] && [ -x /bin/nice ]; then
+ export AX_PROBE_NICED=1
+ exec /bin/nice -n 12 sh "$0" "$@"
+fi
+# On this Broadcom platform the firmware gives user processes CPUs 0-1.
+# Keep the probe off CPU 1, which handles most network soft interrupts.
+if grep -q '^Cpus_allowed_list:[[:space:]]*0-1$' /proc/self/status; then
+ taskset -p 1 "$$" >/dev/null 2>&1 || :
+fi
+export GOMAXPROCS=1
 B=$(cd "$(dirname "$0")" && pwd)
 D=/tmp/ax-codex
 mkdir -p "$D"
 cd "$D"
 exec 7>run.lock
 flock -n 7 || exit 0
+# Stay clear of the minute-boundary firmware watchdogs.
+case "$(date +%S)" in 0?) sleep 12;; esac
 [ "$(dbus get mc3_enable)" = 1 ] && [ "$(dbus get mc3_set_yamlsel_start)" = AX_AUTO ] || exit 0
 [ "$(awk '/MemAvailable/{print $2}' /proc/meminfo)" -gt 82000 ] || exit 1
 api(){
@@ -87,10 +100,26 @@ measure(){
  printf '%s\t%s\t@%s\n' "$(date +%s)" "$rate" "$cur" >>traffic
  tail -480 traffic >traffic.new && mv traffic.new traffic
 }
+# Bounded pairs keep TLS handshakes from crowding out active traffic.
+wait_pair(){
+ for j in $jobs; do wait "$j" || :; done
+ jobs=""
+}
 jobs=""
-if [ "${1:-}" != trial ] && [ "$cur" != REJECT ]; then measure & jobs=$!; fi
-for n in $(cat picks); do "$B/one.sh" "$n" & jobs="$jobs $!"; done
-for j in $jobs; do wait "$j" || :; done
+meter=""
+if [ "${1:-}" != trial ] && [ "$cur" != REJECT ]; then measure & meter=$!; fi
+for n in $(cat picks); do
+ "$B/one.sh" "$n" &
+ child=$!
+ if [ -z "$jobs" ]; then
+  jobs=$child
+ else
+  jobs="$jobs $child"
+  wait_pair
+ fi
+done
+wait_pair
+if [ -n "$meter" ]; then wait "$meter" || :; fi
 # One retry for a transient incumbent failure, only on a reviewed listener.
 if [ -n "$now" ]; then
  incumbent=$((36999+now))

@@ -91,10 +91,10 @@ echo 'PASS excluded current, stale leaders, unknown, mismatched exit, UK/GB and 
 printf 'ignored HK\nincumbent\nsame\nother\nfast\nfailed\nfailed3\nold\nnew\n' >names
 printf '37001 SG\n37002 SG\n37003 JP\n37004 US\n37005 JP\n37006 DE\n37007 KR\n37008 PH\n' >region-map
 : >history
-for t in 15000 15180 15360; do
+for sample_ts in 15000 15180 15360; do
  for pair in 'same 315' 'other 380' 'fast 340' 'failed3 0' 'old 800'; do
   set -- $pair
-  printf '%s\t%s\t@%s\n' "$t" "$2" "$1" >>history
+  printf '%s\t%s\t@%s\n' "$sample_ts" "$2" "$1" >>history
  done
 done
 printf '15200\t0\t@failed\n15300\t0\t@failed\n' >>history
@@ -135,3 +135,20 @@ for v in 100 500; do printf '%s\t%s\t@one\n%s\t300\t@two\n' "$(date +%s)" "$v" "
 busybox sh "$p/score.sh"
 [ "$(head -1 quality)" = '37001 US 0.300' ]
 echo 'PASS less jitter wins equal latency'
+# Exercise the scheduler with a failing worker and an unpaired final port.
+sed -n '/^wait_pair(){/,/^# One retry/p' "$p/../codex/cycle.sh" >pair
+cat >one.sh <<'DATA'
+#!/bin/sh
+echo "+ $1" >>log
+sleep 0.1
+echo "- $1" >>log
+[ "$1" != 37001 ]
+DATA
+chmod +x one.sh
+for count in 1 2 5 6; do
+ : >log
+ awk -v n="$count" 'BEGIN{for(i=0;i<n;i++)print 37000+i}' >picks
+ B=$t cur=REJECT busybox sh -eu pair
+ awk -v n="$count" '$1=="+"{if (++run>2 || seen[$2]++) exit 1; starts++} $1=="-"{run--}END{if(run || starts!=n)exit 1}' log
+done
+echo 'PASS at most two workers, worker failure, tail and full batch'
