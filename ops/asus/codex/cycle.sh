@@ -38,6 +38,14 @@ awk -v allow=" DE FR IN JP KR MY PH SG TR TW GB US VN " '
  }' names >region-map
 { [ -z "$now" ] || echo "$((36999+now))"; head -n 3 leaders 2>/dev/null || :; cut -d' ' -f1 region-map | shuf; } |
  awk 'FILENAME=="region-map"{ok[$1]=1;next} ($1 in ok) && !seen[$1]++ && count++<6 {print $1}' region-map - >picks
+# The standalone installer may not include performance scoring.
+if [ -s history ] && [ -s "$B/score.awk" ] && grep -q 'mode=="plan"' "$B/score.awk"; then
+ awk -v mode=plan -v ts="$(date +%s)" -v current="$((36999+${now:-0}))" -f "$B/score.awk" names region-map FS='\t' history >plan.new
+ if [ -s plan.new ]; then
+  awk 'FILENAME=="region-map"{ok[$1]=1;next} NF!=1 || !($1 in ok) || seen[$1]++ || FNR>6 {exit 1}' region-map plan.new
+  mv plan.new picks
+ fi
+fi
 if [ ! -s picks ]; then
  rm -f probe.yaml small.yaml
  logger -t AXQuality "No reviewed CODEX candidates; skipped all probes"
@@ -58,9 +66,38 @@ while [ "$(netstat -lnt | grep -c '127.0.0.1:37[0-2][0-9][0-9] ')" -lt "$(wc -l 
  sleep 1
 done
 kill -0 "$pid"
+# Observe only byte deltas of the selected CODEX route during normal probes.
+# Do not store connection IDs, destinations or payloads or generate speed traffic.
+sample_bytes(){
+ api connections '' | "$J" -r --arg n "$cur" '.connections[]|select(.chains[0]==$n and (.chains|index("CODEX")))|[.id,.download]|@tsv'
+}
+measure(){
+ before=$(sample_bytes) || return 0
+ [ -n "$before" ] || return 0
+ begin=$(cut -d' ' -f1 /proc/uptime)
+ sleep 2
+ after=$(sample_bytes) || return 0
+ end=$(cut -d' ' -f1 /proc/uptime)
+ rate=$(printf '%s\n--\n%s\n' "$before" "$after" | awk -v dt="$(awk -v a="$begin" -v b="$end" 'BEGIN{print b-a}')" '
+  /^--$/{second=1;next}
+  NF==2 && !second {bytes[$1]=$2;next}
+  NF==2 && ($1 in bytes) && $2>bytes[$1] {d+=$2-bytes[$1]}
+  END{if(dt>=1 && dt<=6 && d>0)printf "%.4f",d*8/1000000/dt}')
+ [ -n "$rate" ] || return 0
+ printf '%s\t%s\t@%s\n' "$(date +%s)" "$rate" "$cur" >>traffic
+ tail -480 traffic >traffic.new && mv traffic.new traffic
+}
 jobs=""
+if [ "${1:-}" != trial ] && [ "$cur" != REJECT ]; then measure & jobs=$!; fi
 for n in $(cat picks); do "$B/one.sh" "$n" & jobs="$jobs $!"; done
 for j in $jobs; do wait "$j" || :; done
+# One retry for a transient incumbent failure, only on a reviewed listener.
+if [ -n "$now" ]; then
+ incumbent=$((36999+now))
+ if [ ! -s "result.$incumbent" ] && grep -qx "$incumbent" picks; then
+  "$B/one.sh" "$incumbent" || :
+ fi
+fi
 cat result.37* 2>/dev/null | sort -k3n > ranked
 use_quality=0
 if [ "${1:-}" != trial ] && [ -x "$B/score.sh" ] && "$B/score.sh"; then

@@ -88,3 +88,50 @@ mv short names
 now=1 busybox sh pick
 [ ! -s picks ]
 echo 'PASS excluded current, stale leaders, unknown, mismatched exit, UK/GB and empty set'
+printf 'ignored HK\nincumbent\nsame\nother\nfast\nfailed\nfailed3\nold\nnew\n' >names
+printf '37001 SG\n37002 SG\n37003 JP\n37004 US\n37005 JP\n37006 DE\n37007 KR\n37008 PH\n' >region-map
+: >history
+for t in 15000 15180 15360; do
+ for pair in 'same 315' 'other 380' 'fast 340' 'failed3 0' 'old 800'; do
+  set -- $pair
+  printf '%s\t%s\t@%s\n' "$t" "$2" "$1" >>history
+ done
+done
+printf '15200\t0\t@failed\n15300\t0\t@failed\n' >>history
+plan(){
+ busybox awk -v ts="$1" -v current="$2" -v mode=plan -f "$p/score.awk" names region-map FS='\t' history >planned
+}
+plan 15400 37001
+[ "$(head -1 planned)" = 37001 ]
+[ "$(sed -n '2p' planned)" = 37004 ]
+[ "$(sort -u planned|wc -l)" = 6 ]
+! grep -Eq '^3700[056]$' planned || exit 1
+grep -qx 37008 planned
+printf '37005 JP\n37006 DE\n' >region-map
+plan 15400 37000
+[ "$(cat planned)" = 37005 ]
+plan 17200 37000
+[ "$(cat planned)" = 37005 ]
+plan 20000 37000
+[ "$(wc -l <planned)" = 2 ]
+echo 'PASS incumbent, region diversity, rotation, 30/60 min cooldown and recovery'
+# Short transfers and new connections must not inflate byte deltas.
+sed -n '/^measure(){/,/^}/p' "$p/../codex/cycle.sh" >measure
+cat >>measure <<'DATA'
+sample_bytes(){
+ if [ -e second ]; then printf 'stable\t2500042\nnew\t90000000\n'; else touch second; printf 'stable\t42\nclosed\t99\n'; fi
+}
+cur='test node'
+measure
+DATA
+busybox sh measure
+awk -F'\t' 'NF!=3 || $3!="@test node" || $2<5 || $2>10.2 {exit 1}' traffic
+echo 'PASS passive throughput with new and closed connections excluded'
+printf 'one\ntwo\n' >names
+printf '37000\n37001\n' >picks
+printf '37000 JP 0.300\n37001 US 0.300\n' >ranked
+: >history
+for v in 100 500; do printf '%s\t%s\t@one\n%s\t300\t@two\n' "$(date +%s)" "$v" "$(date +%s)" >>history; done
+busybox sh "$p/score.sh"
+[ "$(head -1 quality)" = '37001 US 0.300' ]
+echo 'PASS less jitter wins equal latency'
