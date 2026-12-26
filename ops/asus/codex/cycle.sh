@@ -42,7 +42,9 @@ api providers/proxies '' | "$J" -r '[.providers.AP1.proxies[],.providers.AP2.pro
 cmp -s runtime names || exit 2
 # Changing provider content invalidates speed, including reused node names.
 md5sum probe.yaml | cut -d' ' -f1 >generation
-cur=$(cat selected 2>/dev/null || echo REJECT)
+# Read the actual selector before applying stickiness; local state may lag
+# after a manual switch, an API timeout, or an interrupted cycle.
+cur=$(api proxies/CODEX '' | "$J" -er '.now | select(type=="string" and length>0)') || exit 2
 now=$(grep -Fnx "$cur" names | cut -d: -f1)
 # CODEX policy: only reviewed labels from these providers. Unknowns stay idle.
 # https://help.openai.com/en/articles/7947663
@@ -55,6 +57,19 @@ awk -v allow=" DE FR IN JP KR MY PH SG TR TW GB US VN " '
  awk 'FILENAME=="region-map"{ok[$1]=1;next} ($1 in ok) && !seen[$1]++ && count++<6 {print $1}' region-map - >picks
 # The standalone installer may not include performance scoring.
 if [ -s history ] && [ -s "$B/score.awk" ] && grep -q 'mode=="plan"' "$B/score.awk"; then
+ # Only anonymous integer IDs leave the parser. Never log server details.
+ # Reject incomplete tuples and fall back to independent candidates.
+ "$Y" '.proxies[] | [.server, .port, .type] | .[]' probe.yaml |
+  awk -v count="$(wc -l <names)" '
+    NR%3==1 {server=tolower($0)}
+    NR%3==2 {port=$0}
+    NR%3==0 {
+      if (!server || server=="null" || port !~ /^[0-9]+$/ || !$0 || $0=="null") bad=1
+      k=server SUBSEP port SUBSEP $0
+      if (!(k in ids)) ids[k]=++total
+      print 36999+NR/3,ids[k]
+    }
+    END {if (bad || NR!=3*count) exit 1}' >endpoint-ids || : >endpoint-ids
  awk -v mode=plan -v ts="$(date +%s)" -v current="$((36999+${now:-0}))" -f "$B/score.awk" names region-map FS='\t' history >plan.new
  if [ -s plan.new ]; then
   awk 'FILENAME=="region-map"{ok[$1]=1;next} NF!=1 || !($1 in ok) || seen[$1]++ || FNR>6 {exit 1}' region-map plan.new
@@ -162,10 +177,16 @@ if [ "${1:-}" != trial ]; then
  api proxies/CODEX '' > state
  if [ "$("$J" -r .now state)" != "$name" ]; then
   "$J" -cn --arg name "$name" '{name:$name}' > choice
-  api proxies/CODEX '-X PUT -H Content-Type:application/json --data-binary @choice'
+  api proxies/CODEX '-X PUT -H Content-Type:application/json --data-binary @choice' || :
  fi
- api proxies/CODEX '' | "$J" -e --arg n "$name" '.now==$n' >/dev/null
- echo "$name" >selected
+ # Retry readback only. A timed-out write must never be replayed blindly.
+ verified=0
+ for attempt in 1 2 3; do
+  if api proxies/CODEX '' | "$J" -e --arg n "$name" '.now==$n' >/dev/null; then verified=1; break; fi
+  sleep 1
+ done
+ [ "$verified" = 1 ] || exit 6
+ printf '%s\n' "$name" >selected.new && mv selected.new selected
  if [ "$use_quality" = 1 ] && [ ! -f quality-verified ]; then
   logger -t AXQuality "CODEX selected and verified, passing=$(wc -l <quality), history=$(wc -l <history), ttfb=$t" && touch quality-verified || :
  fi

@@ -51,9 +51,17 @@ function spread(v,   x,i) {
 function emit(p) {
     if (p in chosen || !(p in region)) return
     print p
+    occupied[endpoint[p]]=1
     chosen[p]=1; used[region[p]]=1; size++
 }
-function plan(   p,k,best,base,cost,pause,oldest,oldtime) {
+function plan(   p,k,best,base,cost,pause,oldest,oldtime,line,pair) {
+    # Do not let two subscriptions crowd out independent backup paths.
+    for (p in region) endpoint[p]="port-" p
+    while ((getline line < "endpoint-ids")>0) {
+        if (split(line,pair," ")==2 && (pair[1] in region) && pair[2]~/^[0-9]+$/)
+            endpoint[pair[1]]="id-" pair[2]
+    }
+    close("endpoint-ids")
     for (p in region) {
         k=key[p]
         pause=(streak[k]>=3 ? 3600 : (streak[k]==2 ? 1800 : 0))
@@ -71,7 +79,7 @@ function plan(   p,k,best,base,cost,pause,oldest,oldtime) {
     while (size<4) {
         best=0
         for (p in merit) if (!(p in chosen)) {
-            cost=merit[p]+((region[p] in used) ? 220 : 0)
+            cost=merit[p]+((region[p] in used) ? 220 : 0)+((endpoint[p] in occupied) ? 500 : 0)
             if (!best || cost<base) {best=p;base=cost}
         }
         if (!best) break

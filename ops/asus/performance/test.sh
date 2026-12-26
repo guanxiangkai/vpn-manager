@@ -230,3 +230,19 @@ list=todo
 . ./batch-script
 printf '37022 JP\n37074 JP\n'|cmp - batch
 echo 'PASS all 100, interrupted batch, duplicate and foreign listeners excluded'
+printf 'one\ntwo\nthree\nfour\nfive\n' >names
+printf '37000 SG\n37001 SG\n37002 SG\n37003 SG\n37004 SG\n' >region-map
+printf '37000 1\n37001 1\n37002 2\n37003 3\n37004 4\n' >endpoint-ids
+: >history
+for sample_ts in 10000 10180; do
+ for pair in 'one 310' 'two 305' 'three 350' 'four 400' 'five 480'; do
+  set -- $pair
+  printf '%s\t%s\t@%s\n' "$sample_ts" "$2" "$1" >>history
+ done
+done
+plan 10200 37000
+printf '37000\n37002\n37003\n37004\n37001\n' | cmp - planned
+rm endpoint-ids
+plan 10200 37000
+[ "$(sed -n '2p' planned)" = 37001 ]
+echo 'PASS endpoint diversity without removing duplicate subscription fallback'
