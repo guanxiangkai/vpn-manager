@@ -7,7 +7,7 @@ d=/tmp/ax-codex
 [ -d "$d" ] && [ -d "$b" ] || exit 1
 [ "$(md5sum "$b/cycle.sh" | cut -d' ' -f1)" = bd74322941ddc5ecb681f0d5d29f1b73 ] || { echo "Existing cycle differs, stopping"; exit 1; }
 for f in *.sh; do sh -n "$f"; done
-for f in score.awk score.sh monitor.sh flush.sh cycle.before-quality one.before-quality; do
+for f in score.awk speed.sh score.sh monitor.sh flush.sh cycle.before-quality one.before-quality; do
  [ ! -e "$b/$f" ] || exit 1
 done
 if cru l | grep -Eq 'AXSample|AXFlush'; then exit 1; fi
@@ -23,14 +23,14 @@ rollback(){
  cru d AXFlush || :
  mv "$b/cycle.before-quality" "$b/cycle.sh"
  mv "$b/one.before-quality" "$b/one.sh"
- rm -f "$b/one.new" "$b/monitor.sh" "$b/flush.sh" "$b/score.sh" "$b/score.awk" "$b/cycle.new"
+ rm -f "$b/speed.sh" "$b/one.new" "$b/monitor.sh" "$b/flush.sh" "$b/score.sh" "$b/score.awk" "$b/cycle.new"
 }
 trap rollback EXIT
-cp monitor.sh flush.sh score.sh score.awk "$b/"
+cp monitor.sh flush.sh speed.sh score.sh score.awk "$b/"
 cp one.sh "$b/one.new"
 chmod 700 "$b/one.new"
 cp cycle.sh "$b/cycle.new"
-chmod 700 "$b/monitor.sh" "$b/flush.sh" "$b/score.sh" "$b/cycle.new"
+chmod 700 "$b/speed.sh" "$b/monitor.sh" "$b/flush.sh" "$b/score.sh" "$b/cycle.new"
 echo "Registering sampling and archive jobs"
 cru a AXSample "*/5 * * * * $b/monitor.sh"
 cru a AXFlush "7,37 * * * * $b/flush.sh"

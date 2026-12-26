@@ -39,3 +39,14 @@ save(){
 }
 save queue run nodes
 save net monitor network
+# Small fixed snapshot. Only touch verified AXAPPS, independent of the VPN.
+(
+ flock -n 7 || exit 0
+ if [ -s "$D/speed" ]; then
+  if ! cmp -s "$D/speed" speed.tsv; then
+   cp "$D/speed" speed.new && mv speed.new speed.tsv
+  fi
+ elif [ -s speed.tsv ] && [ ! -L speed.tsv ]; then
+  tail -600 speed.tsv >"$D/speed.new" && mv "$D/speed.new" "$D/speed"
+ fi
+) 7>"$D/run.lock"

@@ -40,6 +40,8 @@ done
 
 api providers/proxies '' | "$J" -r '[.providers.AP1.proxies[],.providers.AP2.proxies[]]|.[].name' > runtime
 cmp -s runtime names || exit 2
+# Changing provider content invalidates speed, including reused node names.
+md5sum probe.yaml | cut -d' ' -f1 >generation
 cur=$(cat selected 2>/dev/null || echo REJECT)
 now=$(grep -Fnx "$cur" names | cut -d: -f1)
 # CODEX policy: only reviewed labels from these providers. Unknowns stay idle.
@@ -169,4 +171,8 @@ if [ "${1:-}" != trial ]; then
  fi
  "$J" -nc --arg cc "$cc" --arg node "$name" --argjson t "$t" --argjson time "$(date +%s)" '{cc:$cc,node:$node,ms:($t*1000|round),time:$time}' >/tmp/upload/ax-health.new
  mv /tmp/upload/ax-health.new /tmp/upload/ax-health.json
+fi
+
+if [ "${1:-}" != trial ] && [ "$use_quality" = 1 ] && [ -x "$B/speed.sh" ] && kill -0 "$pid" 2>/dev/null; then
+ "$B/speed.sh" refresh || :
 fi

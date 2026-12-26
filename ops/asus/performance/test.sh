@@ -50,7 +50,7 @@ busybox sh sample
 awk 'NF!=18 || $2!=1 || $3!=15 || $6!=200 {exit 1}' net
 echo 'PASS simulated loss, RTT, HTTP and live dev host counters'
 mkdir -p box/scripts box/live
-cp "$p"/score.* "$p"/monitor.sh "$p"/../codex/one.sh "$p"/../codex/cycle.sh box/scripts/
+cp "$p"/speed.sh "$p"/score.* "$p"/monitor.sh "$p"/../codex/one.sh "$p"/../codex/cycle.sh box/scripts/
 cp flush box/scripts/flush.sh
 sed "s|/tmp/axquality/scripts|$t/box/scripts|;s|/jffs/axapps/codex|$t/box/live|;s|/tmp/ax-codex|$t|" "$p/install.sh" >install
 printf '#!/bin/sh\ncase "$1" in l) cat "$mock";; a) [ "$2" != "${fail:-}" ] || exit 1; echo "$2" >>"$mock";; d) sed -i "/$2/d" "$mock";; esac\n' >cru
@@ -152,3 +152,81 @@ for count in 1 2 5 6; do
  awk -v n="$count" '$1=="+"{if (++run>2 || seen[$2]++) exit 1; starts++} $1=="-"{run--}END{if(run || starts!=n)exit 1}' log
 done
 echo 'PASS at most two workers, worker failure, tail and full batch'
+# Speed changes the order but cannot qualify a failed node.
+printf 'A SG - one [AP1]\nB SG - one [AP2]\nA US - fail [AP1]\n' >names
+printf '37000 SG\n37001 SG\n37002 US\n' >region-map
+printf '37000\n37001\n37002\n' >picks
+printf '37000 SG 0.300\n37001 SG 0.350\n' >ranked
+: >history
+cp region-map sweep.map
+cp names sweep.names
+echo 0123456789abcdef0123456789abcdef >generation
+cp generation sweep.hash
+stamp=$(date +%s)
+printf '37000\tSG\tSG\tok\t300\t2.000\t3.000\t%s\n37001\tSG\tSG\tok\t350\t9.000\t25.000\t%s\n37002\tUS\tHK\tok\t1\t90.000\t90.000\t%s\n' "$stamp" "$stamp" "$stamp" >sweep.tsv
+busybox sh "$p/speed.sh" import sweep.tsv
+busybox sh "$p/speed.sh" import sweep.tsv
+[ "$(wc -l <speed)" = 2 ]
+busybox sh "$p/score.sh"
+[ "$(head -1 quality)" = '37001 SG 0.350' ]
+[ "$(wc -l <quality)" = 2 ]
+awk '$2==37000{a=$1}$2==37001{b=$1}END{exit !(a>b+350 && b>0)}' scores
+busybox sh "$p/score.sh"
+busybox awk -v mode=plan -v current=0 -v ts="$stamp" -f "$p/score.awk" names region-map FS='\t' history >result
+[ "$(head -1 result)" = 37001 ]
+busybox awk -v ts="$((stamp+172801))" -f "$p/score.awk" names picks ranked FS='\t' history | sort -n >expired
+[ "$(head -1 expired)" = '500 37000 SG 0.300' ]
+echo abcdef0123456789abcdef0123456789 >generation
+if busybox sh "$p/speed.sh" import sweep.tsv;then exit 1;fi
+busybox sh "$p/score.sh"
+[ "$(head -1 quality)" = '37000 SG 0.300' ]
+cp sweep.hash generation
+echo 'PASS validated speed import, no duplicates, plan/rank, expiry and changed config'
+busybox sh flush
+cmp speed usb/.quality/speed.tsv
+rm speed
+busybox sh flush
+cmp speed usb/.quality/speed.tsv
+echo 'PASS USB snapshot and restore'
+printf 'MemAvailable: 68000 kB\n' >mem
+printf 'eth4: 101 0 0 0 0 0 0 0 102\n' >wan
+sed -e "s|/proc/meminfo|$PWD/mem|g;s|/proc/net/dev|$PWD/wan|g" "$p/speed.sh" >refresher
+printf '#!/bin/sh\necho "$*" >>transfers\necho "200 1048576 0.2 0.7"\n' >curl
+chmod +x curl
+busybox sh refresher refresh
+[ ! -e transfers ]
+: >speed
+busybox sh refresher refresh
+[ "$(wc -l <speed)" = 1 ]
+grep -Fq '16.777' speed
+printf '#!/bin/sh\necho "$*" >>transfers\necho "200 90000 0.2 0.7"\n' >curl
+busybox sh refresher refresh
+awk -F'\t' 'NR==2{exit !($3==0)}' speed
+busybox sh refresher refresh
+[ "$(wc -l <transfers)" = 2 ]
+awk -v ts="$stamp" 'BEGIN{for(i=1;i<=100;i++)printf "%s\t0\t0\t@old\tunused\n",ts}' >speed
+busybox sh refresher refresh
+[ "$(wc -l <transfers)" = 2 ]
+echo 'PASS exact size, one sample, failed transfer cooldown and rolling byte budget'
+# The administrative sweep resumes by listener only while both snapshots
+# still match. Exercise five full batches plus a mid-batch interruption.
+sed -n '/^ awk .*FILENAME=="sweep.map".*head -20/p' "$p/sweep.sh" >batch-script
+[ -s batch-script ]
+d=$PWD
+out=resume.tsv
+list=sweep.map
+awk 'BEGIN{for(i=0;i<100;i++)print 37000+i,"JP"}' >sweep.map
+: >"$out"
+for size in 20 20 7 20 20 13; do
+ . ./batch-script
+ head -n "$size" batch >>"$out"
+done
+cmp "$out" sweep.map
+. ./batch-script
+[ ! -s batch ]
+printf '37022\n37022\n37074\n37999\n' >todo
+list=todo
+: >"$out"
+. ./batch-script
+printf '37022 JP\n37074 JP\n'|cmp - batch
+echo 'PASS all 100, interrupted batch, duplicate and foreign listeners excluded'

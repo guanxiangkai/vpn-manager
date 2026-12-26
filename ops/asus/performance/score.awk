@@ -18,6 +18,30 @@ FILENAME=="history" && NF==3 && $1<=ts && $1>ts-86400 && ($3 in active) {
         count[k]++;streak[k]=0;success[k]=$1
     }
 }
+# Use body throughput only: Codex TTFB is already a separate term.
+# Approximate additional transfer cost for 512 KiB vs 12 Mbps.
+# Decay at 24h, expire at 48h. No Internet or speed data required.
+function speeds(    sig,line,f,k,ageSec,w,mbps,t) {
+    if ((getline sig < "generation")<=0 || length(sig)!=32) return
+    close("generation")
+    while ((getline line < "speed")>0) {
+        if (split(line,f,"\t")!=5 || f[5]!=sig || !(f[4] in active)) continue
+        if (f[1]!~/^[0-9]+$/ || f[3]!~/^[0-9]+[.][0-9]+$/ || f[3]<=0) continue
+        ageSec=ts-f[1]
+        if (ageSec<0 || ageSec>=172800) continue
+        k=f[4];w=1/(1+ageSec/21600)
+        weight[k]+=w;mbsum[k]+=w*f[3]
+        if (f[1]>fresh[k]) fresh[k]=f[1]
+    }
+    close("speed")
+    for(k in weight){
+        mbps=mbsum[k]/weight[k]
+        t=4194.304/mbps-349.525
+        t=(t>480?480:(t< -180?-180:t))
+        ageSec=ts-fresh[k]
+        transfer[k]=t*(ageSec<86400?1:(172800-ageSec)/86400)
+    }
+}
 function spread(v,   x,i) {
     if (v<=0) return 0
     x=1000
@@ -63,19 +87,20 @@ function plan(   p,k,best,base,cost,pause,oldest,oldtime) {
     if (!size && oldest) emit(oldest)
 }
 END {
+    speeds()
     for (k in active) {
         if (good[k]>0) {
             avg[k]=sum[k]/good[k]
             variance=sq[k]/good[k]-avg[k]*avg[k]
             jitter[k]=spread(variance)
         }
-        penalty[k]=0.35*jitter[k]+2500*fail[k]/(total[k]+3)+200*(streak[k]>3?3:streak[k])
+        penalty[k]=transfer[k]+0.35*jitter[k]+2500*fail[k]/(total[k]+3)+200*(streak[k]>3?3:streak[k])
     }
     if (mode=="plan") {plan();exit}
     for (p in valid) {
         k=key[p]; v=ms[p]
         if (good[k]>0) v=0.7*v+0.3*avg[k]
-        print v+penalty[k],valid[p]
+        print 200+v+penalty[k],valid[p]
     }
     for (p in key) if (key[p] in active)
         printf "%s\t%d\t%s\n",ts,ms[p]+0,key[p] >>"observations"
